@@ -748,7 +748,10 @@ class HttpTestCase(unittest.TestCase):
                 # installation, not the new loopback-only first-run wizard.
                 c.server_settings_store(conn, {"server.setup_mode": "legacy"})
                 conn.close()
-                server = c.AttaccaServer(("127.0.0.1", 0), db)
+                # A login-free server behind a named proxy must list the
+                # name (serve --allow-host) to pass the DNS-rebinding check.
+                server = c.AttaccaServer(("127.0.0.1", 0), db,
+                                         allowed_hosts=("snapshot.example",))
                 thread = threading.Thread(target=server.serve_forever,
                                           daemon=True)
                 thread.start()
@@ -1051,7 +1054,8 @@ class HttpTestCase(unittest.TestCase):
         status, body, _ = self.rest("GET", "/v1/nope")
         self.assertEqual(status, 404)
         req = urllib.request.Request(self.server.base + "/v1/projects",
-                                     data=b"{not json", method="POST")
+                                     data=b"{not json", method="POST",
+                                     headers={"Content-Type": "application/json"})
         try:
             urllib.request.urlopen(req, timeout=10)
             self.fail("expected 400")
@@ -1670,7 +1674,8 @@ class HttpTestCase(unittest.TestCase):
         self.assertIsInstance(resp, list)
         self.assertEqual({r["id"] for r in resp}, {21, 22})
         req = urllib.request.Request(self.server.base + "/mcp",
-                                     data=b"not json at all", method="POST")
+                                     data=b"not json at all", method="POST",
+                                     headers={"Content-Type": "application/json"})
         try:
             urllib.request.urlopen(req, timeout=10)
             self.fail("expected 400")

@@ -37,6 +37,7 @@ import hmac
 import http.cookies
 import io
 import importlib.util
+import ipaddress
 import json
 import os
 import random
@@ -66,7 +67,7 @@ try:
 except ImportError:  # pragma: no cover - Windows keeps thread serialization
     fcntl = None
 
-VERSION = "0.5.14"
+VERSION = "0.5.15"
 MCP_SUPPORTED_PROTOCOLS = ("2024-11-05", "2025-03-26", "2025-06-18")
 MCP_DEFAULT_PROTOCOL = "2025-06-18"
 DEFAULT_UPDATE_INTERVAL_SECONDS = 60
@@ -2743,6 +2744,76 @@ def auth_grant_single_user_legacy_project_memberships(conn, principal):
     return granted
 
 
+def auth_grant_workspace_memberships_in_tx(conn, user_row, actor_id,
+                                           granted_by, reason,
+                                           revive_revoked=False, extra=None):
+    """Give one account membership in every workspace, one ledger event each.
+
+    Call inside an open write_tx. A workspace where the account already has
+    an active membership is skipped. A revoked membership is restored only
+    with ``revive_revoked`` (a brand-new account has none); otherwise an
+    explicit earlier removal is respected. Every grant is recorded as
+    ``auth.workspace_member_granted`` in that workspace's ledger, like the
+    Members card's own grants.
+    """
+    granted = []
+    for row in conn.execute(
+            "SELECT project_id FROM projects ORDER BY project_id").fetchall():
+        project_id = row["project_id"]
+        current = conn.execute(
+            "SELECT revoked_at FROM auth_project_memberships"
+            " WHERE user_id=? AND project_id=?",
+            (user_row["user_id"], project_id)).fetchone()
+        if current is not None and (current["revoked_at"] is None or
+                                    not revive_revoked):
+            continue
+        conn.execute(
+            "INSERT INTO auth_project_memberships"
+            " (user_id,project_id,granted_at,granted_by,revoked_at)"
+            " VALUES (?,?,?,?,NULL)"
+            " ON CONFLICT(user_id,project_id) DO UPDATE SET"
+            " revoked_at=NULL,granted_at=excluded.granted_at,"
+            " granted_by=excluded.granted_by",
+            (user_row["user_id"], project_id, now_iso(), granted_by))
+        payload = {"username": user_row["username"],
+                   "user_id": user_row["user_id"],
+                   "granted_by": granted_by,
+                   "reason": reason}
+        payload.update(extra or {})
+        append_event(conn, project_id, actor_id, "human",
+                     "auth.workspace_member_granted", payload, in_tx=True)
+        granted.append(project_id)
+    return granted
+
+
+def auth_grant_local_mode_admin_memberships(conn, principal):
+    """When login is turned on from login-free local mode, keep admins working.
+
+    In local mode every workspace is open to everyone, and workspaces created
+    there get no membership rows. Browser sessions of administrators see
+    every workspace anyway, but their client API keys are scoped to real
+    memberships. The single-account cutover above covers a server with one
+    account; with several accounts (for example one added in Settings ->
+    Accounts while login was off) the owner and every active administrator
+    get membership in every workspace they have no membership record for.
+    Explicitly revoked memberships stay revoked. Call inside write_tx.
+    """
+    if not principal or not principal.get("is_owner"):
+        raise AuthorizationError(
+            "server_owner_required: local-mode membership grant denied")
+    granted = []
+    for user in conn.execute(
+            "SELECT user_id,username FROM auth_users WHERE disabled_at IS NULL"
+            " AND (is_admin=1 OR user_id=?) ORDER BY username",
+            (principal["user_id"],)).fetchall():
+        for project_id in auth_grant_workspace_memberships_in_tx(
+                conn, user, "web.%s" % principal["username"],
+                principal["username"], "login_enabled_from_local_mode"):
+            granted.append({"username": user["username"],
+                            "project_id": project_id})
+    return granted
+
+
 def _auth_validate_client_projects(conn, principal, memberships):
     """Validate the optional workspace scope for one client-install key.
 
@@ -4624,11 +4695,19 @@ def auth_activate(conn, principal, confirmed, expected_readiness_version=None,
     if enabled and getattr(server, "auth_mode", "auto") != "auto":
         raise AttaccaError("restart with --auth-mode auto before enabling protection")
     with write_tx(conn):
+        from_local_mode = enabled and server_access_mode(conn) == "local"
         claimed_owner_aliases = auth_claim_single_user_legacy_owner_aliases(
             conn, principal) if enabled else []
         claimed_project_memberships = \
             auth_grant_single_user_legacy_project_memberships(
                 conn, principal) if enabled else []
+        local_mode_memberships = \
+            auth_grant_local_mode_admin_memberships(conn, principal) \
+            if from_local_mode else []
+        claimed_project_memberships = sorted(
+            set(claimed_project_memberships) |
+            {item["project_id"] for item in local_mode_memberships
+             if item["username"] == principal["username"]})
         readiness = auth_activation_readiness(
             conn, server=server, include_details=False)
         if enabled and not readiness["ready"]:
@@ -4654,6 +4733,7 @@ def auth_activate(conn, principal, confirmed, expected_readiness_version=None,
             "claimed_legacy_owner_aliases": claimed_owner_aliases,
             "claimed_legacy_project_memberships":
                 claimed_project_memberships,
+            "granted_local_mode_memberships": local_mode_memberships,
             "readiness_version": readiness["readiness_version"]}
 
 
@@ -15403,7 +15483,8 @@ class AttaccaServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, addr, db_path, default_project=None, verbose=False,
-                 auth=False, auth_mode="auto", allow_self_registration=False):
+                 auth=False, auth_mode="auto", allow_self_registration=False,
+                 setup_token=None, allowed_hosts=None):
         auth_mode = str(auth_mode or "auto").strip().lower()
         if auth_mode not in AUTH_MODES:
             raise AttaccaError(
@@ -15458,6 +15539,11 @@ class AttaccaServer(ThreadingHTTPServer):
             self.verbose = verbose
             self.distribution_snapshot = distribution_snapshot
             self.auth_mode = auth_mode
+            # Per-process first-run/account-creation token for setup from
+            # another device (X-Attacca-Setup-Token); None disables it.
+            self.setup_token = setup_token
+            # Operator-allowed Host names for login-free/first-run requests.
+            self.allowed_hosts = tuple(allowed_hosts or ())
             self.auth_artifact_sha256_at_start = \
                 auth_artifact_sha256_at_start
             # --auth is now a readiness request only.  It cannot persist or
@@ -15537,7 +15623,10 @@ class AttaccaHandler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         if self.server.verbose:
-            sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+            # Never write the one-time setup token from a setup link.
+            line = re.sub(r"(setup_token=)[^&\s\"]+", r"\1[redacted]",
+                          fmt % args)
+            sys.stderr.write("%s %s\n" % (self.address_string(), line))
 
     # -- plumbing -----------------------------------------------------------
 
@@ -16219,15 +16308,31 @@ class AttaccaHandler(BaseHTTPRequestHandler):
         set_current_request_auth_user(active=False)
         try:
             access_mode = server_access_mode(self._conn())
-            if access_mode in ("pending", "local") or path in (
-                    "/v1/setup", "/v1/auth/bootstrap"):
+            setup_path = path in ("/v1/setup", "/v1/auth/bootstrap",
+                                  "/v1/auth/local-accounts")
+            # Every mode without enforced login gets the browser boundary
+            # (Host, Origin, Sec-Fetch-Site, JSON-only writes): "legacy"
+            # databases (older installs, or accounts made with
+            # /v1/auth/bootstrap but login never turned on) are exactly as
+            # open as "local" mode, so a web page must not reach them either.
+            # Static pages and plugin downloads carry no workspace data and an
+            # existing installation may serve them under any proxied name.
+            legacy_public = access_mode == "legacy" and (
+                path in ("/", "/app", "/app/", "/install.sh", "/plugin.zip",
+                         "/plugin/marketplace.json")
+                or path.startswith("/plugin.git/"))
+            if (access_mode in ("pending", "local", "legacy")
+                    and not legacy_public) or setup_path:
                 guard = _local_access_runtime()
+                pending_private = access_mode == "pending" and path not in (
+                    "/", "/app", "/app/", "/healthz", "/v1/auth/status")
                 try:
-                    guard.validate_request(self, require_loopback=(
-                        path in ("/v1/setup", "/v1/auth/bootstrap") or
-                        (access_mode == "pending" and path not in (
-                            "/", "/app", "/app/", "/healthz",
-                            "/v1/auth/status"))))
+                    # The setup token stands in for loopback only on the
+                    # setup/account routes; before setup every other API
+                    # route stays limited to direct local requests.
+                    guard.validate_request(
+                        self, require_loopback=setup_path or pending_private,
+                        allow_setup_token=setup_path)
                 except guard.LocalAccessError as error:
                     raise AuthorizationError(str(error)) from error
             self.principal = self._authenticate_request()
@@ -16238,6 +16343,7 @@ class AttaccaHandler(BaseHTTPRequestHandler):
                                "/install.sh", "/plugin.zip",
                                "/plugin/marketplace.json",
                                "/v1/auth/status", "/v1/auth/bootstrap", "/v1/setup",
+                               "/v1/auth/local-accounts",
                                "/v1/auth/login", "/v1/auth/register",
                                "/v1/auth/invitations/accept",
                                "/v1/auth/client-authorizations",
@@ -16904,13 +17010,16 @@ def _auth_status_payload(h):
     access_mode = server_access_mode(h._conn())
     guard = _local_access_runtime()
     network_exposed = guard.network_exposed(h.server.server_address)
+    setup_allowed = guard.setup_allowed(h)
     result = {
         "setup_required": access_mode == "pending",
         "access_mode": access_mode,
         "anonymous_access": access_mode == "local" and not enabled,
         "network_exposed": network_exposed,
         "login_recommended": network_exposed or h.server.auth_requested,
-        "setup_allowed": guard.setup_allowed(h),
+        "setup_allowed": setup_allowed,
+        "local_account_creation": _local_account_creation_status(
+            h, access_mode, setup_allowed),
         "authentication_required": enabled,
         "authentication_mode": h.server.auth_mode,
         "compatibility_active": h._compatibility_active(),
@@ -17065,6 +17174,132 @@ def _r_setup(h, m, q):
         _reply_auth_session(h, 201, session)
     else:
         h._reply_json(200, _auth_status_payload(h), {"Cache-Control": "no-store"})
+
+
+def _server_owner_row(conn):
+    owner_id = _auth_setting(conn, "auth.owner_user_id", None)
+    if not owner_id:
+        return None
+    return conn.execute(
+        "SELECT * FROM auth_users WHERE user_id=?", (owner_id,)).fetchone()
+
+
+def _local_account_creation_status(h, access_mode, setup_allowed):
+    """Whether this request may add an account on a login-free server.
+
+    The owner name is shown only in local mode, where anonymous access
+    already exposes every workspace and account-free settings.
+    """
+    conn = h._conn()
+    accounts_exist = bool(conn.execute(
+        "SELECT 1 FROM auth_users LIMIT 1").fetchone())
+    owner_username = None
+    if access_mode == "local":
+        owner = _server_owner_row(conn)
+        owner_username = owner["username"] if owner else None
+    return {"allowed": bool(access_mode == "local" and setup_allowed),
+            "accounts_exist": accounts_exist,
+            "owner_username": owner_username}
+
+
+def _r_auth_local_accounts(h, m, q):
+    """Create an account on a login-free (local mode) server.
+
+    Guarded like first-run setup: a loopback peer or the server's setup
+    token. With no accounts the first one becomes the server owner and may
+    turn on login protection at once; otherwise an additional administrator
+    is created with access to every workspace. Creating an account never
+    turns on login by itself.
+    """
+    body = h._body_json()
+    enable_login = body.get("enable_login", False)
+    if not isinstance(enable_login, bool):
+        raise AttaccaError("enable_login must be true or false")
+    conn = h._conn()
+
+    def require_local(mode):
+        if mode == "pending":
+            raise AuthorizationError(
+                "first_run_setup_required: finish first-run setup in the"
+                " console (it creates the owner account)")
+        if mode != "local":
+            raise AuthorizationError(
+                "local_accounts_unavailable: this server uses login"
+                " protection; sign in as an administrator and add accounts"
+                " in Settings -> Accounts")
+
+    require_local(server_access_mode(conn))
+    if enable_login and h.server.auth_mode != "auto":
+        raise AttaccaError(
+            "restart with --auth-mode auto before enabling protection")
+    session = None
+    conflict = None
+    with write_tx(conn):
+        require_local(server_access_mode(conn))
+        accounts_exist = bool(conn.execute(
+            "SELECT 1 FROM auth_users LIMIT 1").fetchone())
+        if accounts_exist and enable_login:
+            owner = _server_owner_row(conn)
+            name = owner["username"] if owner else "owner"
+            conflict = (
+                "owner_sign_in_required: sign in as the server owner '%s' to"
+                " turn on login (forgot it? python3 attacca.py auth"
+                " reset-password %s)" % (name, name))
+        else:
+            created = auth_create_user(
+                conn, body.get("username"), body.get("password"),
+                is_admin=True, bootstrap=not accounts_exist)
+            row = conn.execute("SELECT * FROM auth_users WHERE user_id=?",
+                               (created["user"]["user_id"],)).fetchone()
+            principal = _auth_principal(conn, row, "session")
+            # Server admins see every workspace in the browser, but client
+            # API keys are scoped to real memberships; without them an AI
+            # client approved by this account fails client_key_scope_denied.
+            # Each grant is a ledger event naming who created the account
+            # (a signed-in account, or the anonymous local operator).
+            creator = getattr(h, "principal", None) or {}
+            creator_name = creator.get("username") \
+                if creator.get("auth_kind") == "session" else None
+            guard = _local_access_runtime()
+            auth_grant_workspace_memberships_in_tx(
+                conn, row,
+                "web.%s" % creator_name if creator_name else "web.local",
+                creator_name, "local_account_created",
+                revive_revoked=True, extra={
+                    "granted_via": "local_account_creation",
+                    "authority": "loopback"
+                    if guard.direct_loopback_request(h) else "setup_token"})
+            if enable_login:
+                auth_activate(conn, principal, confirmed=True,
+                              server=h.server)
+                server_settings_store(
+                    conn, {"server.setup_mode": "protected",
+                           "server.setup_completed_at": now_iso()})
+                session = auth_create_session(conn, row)
+    if conflict:
+        h._reply_json(409, {"error": conflict,
+                            "code": "owner_sign_in_required"},
+                      {"Cache-Control": "no-store"})
+        return
+    user = _public_auth_user(row)
+    user["is_owner"] = bool(principal["is_owner"])
+    auth = _auth_status_payload(h)
+    headers = {"Cache-Control": "no-store"}
+    if session:
+        auth.update({"authenticated": True, "bootstrap_required": False,
+                     "user": user,
+                     "principal": {"auth_kind": "session",
+                                   "actor_id": None,
+                                   "actor_type": "human",
+                                   "project_id": None,
+                                   "runtime": None},
+                     "csrf_token": session["csrf"]})
+        headers["Set-Cookie"] = _auth_cookie_headers(
+            session=session, secure=_base_url(h).startswith("https://"))
+    h._reply_json(201, {"ok": True, "user": user,
+                        "owner": bool(principal["is_owner"]),
+                        "login_enabled": bool(session),
+                        "auth": auth}, headers)
 
 
 def _r_auth_bootstrap(h, m, q):
@@ -18953,6 +19188,7 @@ ROUTES = [
     (*_route_def("GET", "/healthz"), _r_healthz),
     (*_route_def("GET", "/v1/auth/status"), _r_auth_status),
     (*_route_def("POST", "/v1/setup"), _r_setup),
+    (*_route_def("POST", "/v1/auth/local-accounts"), _r_auth_local_accounts),
     (*_route_def("GET", "/v1/managed-law"), _r_managed_law),
     (*_route_def("GET", "/v1/migration-directive"), _r_migration_directive),
     (*_route_def("POST", "/v1/auth/bootstrap"), _r_auth_bootstrap),
@@ -19086,30 +19322,127 @@ ROUTES = [
 ]
 
 
+def _report_busy_port(host, port, db_path):
+    """Explain an occupied port without a traceback; return exit code 1."""
+    where = "all network interfaces" if _wildcard_bind(host) else host
+    print("attacca serve: port %d on %s is already in use." % (port, where),
+          file=sys.stderr, flush=True)
+    health = server_health("http://127.0.0.1:%d" % port) or (
+        server_health("http://%s:%d" % (host, port))
+        if not _wildcard_bind(host) else None)
+    if health:
+        print("  An Attacca server (version %s, db %s) is already running "
+              "there." % (health.get("version"), health.get("db")),
+              file=sys.stderr, flush=True)
+        # Manage the server that is actually on the port: its own db (from
+        # /healthz) and this port, not the db of the refused `serve`.
+        running_db = health.get("db") or db_path
+        try:
+            configured_port = _local_server_url()[1]
+        except Exception:
+            configured_port = DEFAULT_PORT
+        port_args = () if int(port) == int(configured_port) else (
+            "--port", str(port))
+        print("  Make that server reachable on your LAN:  %s" %
+              _cli_command("server", "lan", *port_args, db_path=running_db),
+              file=sys.stderr, flush=True)
+        print("  Keep it on this machine only:            %s" %
+              _cli_command("server", "local", *port_args,
+                           db_path=running_db),
+              file=sys.stderr, flush=True)
+        print("  Restart it (e.g. after an update):       %s" %
+              _cli_command("server", "restart", *port_args,
+                           db_path=running_db),
+              file=sys.stderr, flush=True)
+    else:
+        print("  Another program is using it. Choose a different --port, or"
+              " stop that program.", file=sys.stderr, flush=True)
+    return 1
+
+
 def run_server(db_path, host="127.0.0.1", port=DEFAULT_PORT,
                default_project=None, verbose=False, auth=False,
-               auth_mode="auto", allow_self_registration=False):
-    server = AttaccaServer((host, port), db_path,
-                           default_project=default_project, verbose=verbose,
-                           auth=auth, auth_mode=auth_mode,
-                           allow_self_registration=allow_self_registration)
+               auth_mode="auto", allow_self_registration=False,
+               allowed_hosts=None):
+    setup_token = secrets.token_urlsafe(24)
+    hosts = resolve_allowed_hosts(allowed_hosts)
+    try:
+        server = AttaccaServer((host, port), db_path,
+                               default_project=default_project,
+                               verbose=verbose, auth=auth, auth_mode=auth_mode,
+                               allow_self_registration=allow_self_registration,
+                               setup_token=setup_token, allowed_hosts=hosts)
+    except OSError as error:
+        if error.errno == errno.EADDRINUSE:
+            return _report_busy_port(host, port, db_path)
+        if error.errno in (errno.EADDRNOTAVAIL, errno.EACCES):
+            print("attacca serve: cannot listen on %s:%d (%s)." % (
+                host, port, error.strerror or error), file=sys.stderr,
+                flush=True)
+            return 1
+        raise
     real_port = server.server_address[1]
-    base = "http://%s:%d" % (host, real_port)
-    print("attacca server listening on %s" % base, flush=True)
+    urls = server_listen_urls(host, real_port)
+    base = urls[0]
+    if _wildcard_bind(host):
+        print("attacca server listening on all network interfaces, port %d"
+              % real_port, flush=True)
+        print("  this machine: %s/app" % base, flush=True)
+        for url in urls[1:]:
+            print("  on your LAN:  %s/app" % url, flush=True)
+        if len(urls) == 1:
+            print("  on your LAN:  http://<this machine's IP>:%d/app" %
+                  real_port, flush=True)
+    else:
+        print("attacca server listening on %s" % base, flush=True)
+    if not is_loopback_bind(host) and running_in_container():
+        print("  note: running inside a container. Other devices must use "
+              "the HOST machine's IP and the port published/forwarded to "
+              "this container (e.g. docker run -p %d:%d), not the container "
+              "address." % (real_port, real_port), flush=True)
     print("  db:   %s" % db_path, flush=True)
     print("  MCP:  %s/mcp    REST: %s/v1/projects" % (base, base), flush=True)
     print("  console: %s/" % base, flush=True)
     print("  plugin install: curl -fsSL %s/install.sh | sh" % base, flush=True)
+    if hosts:
+        print("  allowed host names: %s" % ", ".join(hosts), flush=True)
     auth_state = auth_activation_readiness(
         server.conn(), server=server, include_details=False)
     access_mode = server_access_mode(server.conn())
+    exposed = _local_access_runtime().network_exposed(server.server_address)
+    token_path = server_setup_token_path(db_path)
+    pid_path = server_pidfile_path(db_path)
+    try:
+        _write_private_file(token_path, (setup_token + "\n").encode("utf-8"))
+    except (OSError, AttaccaError):
+        token_path = None
     if access_mode == "pending":
-        print("  first-run setup: open the console on localhost to choose login"
-              " protection and install coding clients", flush=True)
-    if host not in ("127.0.0.1", "localhost", "::1") \
-            and auth_state["effective_authentication"] != "required":
+        print("  first-run setup: open the console on this machine to choose"
+              " login protection and install coding clients", flush=True)
+    if exposed and access_mode in ("pending", "local"):
+        lan = [url for url in urls if not url.startswith("http://127.")]
+        link = (lan[0] if lan else "http://<this machine's IP>:%d" % real_port)
+        if os.environ.get(SETUP_TOKEN_BANNER_ENV) == "file" and token_path:
+            # Background start: the banner goes to server.log, which people
+            # paste when asking for help. Point at the private file instead.
+            print("  set up from another device (first-run or creating an "
+                  "account): %s/app?setup_token=<the token in %s>; `%s` "
+                  "prints the full link" % (
+                      link, token_path,
+                      _cli_command("server", "show", db_path=db_path)),
+                  flush=True)
+        else:
+            print("  set up from another device (first-run or creating an "
+                  "account): %s/app?setup_token=%s" % (link, setup_token),
+                  flush=True)
+            if token_path:
+                print("    (valid until this server restarts; also saved in "
+                      "%s)" % token_path, flush=True)
+    if exposed and auth_state["effective_authentication"] != "required":
         print("  WARNING: unauthenticated server bound to a non-localhost "
-              "address (no encryption in this build)", flush=True)
+              "address: anyone who can reach it can read and change every "
+              "workspace (no encryption in this build). Turn on login "
+              "protection in the console: Settings -> Accounts.", flush=True)
     elif auth_state["effective_authentication"] == "required":
         print("  authentication: required", flush=True)
     else:
@@ -19119,6 +19452,19 @@ def run_server(db_path, host="127.0.0.1", port=DEFAULT_PORT,
     if server_self_registration_mode(server.conn()) == "open":
         print("  self-registration: open (anyone who can reach this server "
               "may create an account; no rate limiting)", flush=True)
+    pid = os.getpid()
+    try:
+        _write_private_file(pid_path, _json_switch_bytes({
+            "pid": pid, "host": host, "port": real_port,
+            "db": str(Path(db_path).expanduser().resolve()),
+            "version": VERSION, "script": str(script_path()),
+            # Only the names given on this command line: env/config names
+            # are re-read by every start, these are passed on by a restart.
+            "allow_hosts": list(_local_access_runtime().normalize_allowed_hosts(
+                allowed_hosts or ())),
+            "started_at": now_iso()}))
+    except (OSError, AttaccaError):
+        pid_path = None
     previous_sigterm = None
     if threading.current_thread() is threading.main_thread() \
             and hasattr(signal, "SIGTERM"):
@@ -19134,8 +19480,19 @@ def run_server(db_path, host="127.0.0.1", port=DEFAULT_PORT,
         pass
     finally:
         server.server_close()
+        if pid_path is not None:
+            _remove_owned_file(pid_path, lambda path: json.loads(
+                path.read_text()).get("pid") == pid)
+        if token_path is not None:
+            _remove_owned_file(token_path, lambda path: hmac.compare_digest(
+                path.read_text().strip(), setup_token))
         if previous_sigterm is not None:
             signal.signal(signal.SIGTERM, previous_sigterm)
+    return 0
+
+
+def is_loopback_bind(host):
+    return not _local_access_runtime().network_exposed((host, 0))
 
 
 OFFLINE_PROXY_READ_TOOLS = {
@@ -23674,8 +24031,32 @@ def server_alive(url):
         return False
 
 
-def ensure_server_running(url, db_path):
+SETUP_TOKEN_BANNER_ENV = "ATTACCA_SETUP_TOKEN_BANNER"
+
+
+def _open_private_log(path):
+    """Open ``path`` for appending with owner-only permissions."""
+    path = Path(path)
+    if path.is_symlink():
+        raise AttaccaError("refusing to write server log through a symlink: %s"
+                           % path)
+    fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT |
+                 getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except (AttributeError, OSError):
+        pass
+    return os.fdopen(fd, "ab")
+
+
+def ensure_server_running(url, db_path, bind_host=None, allowed_hosts=None):
     """Start the attacca server in the background if it isn't up yet.
+
+    Clients on this machine keep using the loopback URL; the server binds the
+    machine's configured ``bind_host`` (``attacca server lan`` stores
+    0.0.0.0) so an auto-start never silently reverts a LAN setup.
+    ``allowed_hosts`` are extra ``--allow-host`` names (a restart passes on
+    the ones the previous server was started with).
     Returns {"started": bool, "log": path|None, "pid": int|None}."""
     if server_alive(url):
         return {"started": False, "log": None, "pid": None}
@@ -23687,14 +24068,23 @@ def ensure_server_running(url, db_path):
             "cannot start it for you — start it on that machine with "
             "`attacca.py serve`" % url)
     port = parsed.port or DEFAULT_PORT
+    host = bind_host or machine_bind_host()[0]
     log_path = Path(db_path).resolve().parent / "server.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(log_path, "ab") as log:
+    command = [sys.executable, script_path(), "--db", str(db_path), "serve",
+               "--host", host, "--port", str(port)]
+    for name in _local_access_runtime().normalize_allowed_hosts(
+            allowed_hosts or ()):
+        command += ["--allow-host", name]
+    # The log may be pasted when asking for help: the background server
+    # names the setup-token file instead of printing the live token, and
+    # the log itself is owner-only like the token file.
+    env = dict(os.environ)
+    env[SETUP_TOKEN_BANNER_ENV] = "file"
+    with _open_private_log(log_path) as log:
         proc = subprocess.Popen(
-            [sys.executable, script_path(), "--db", str(db_path), "serve",
-             "--host", host, "--port", str(port)],
-            stdout=log, stderr=log, stdin=subprocess.DEVNULL,
-            start_new_session=True)
+            command, stdout=log, stderr=log, stdin=subprocess.DEVNULL,
+            start_new_session=True, env=env)
     # The server intentionally outlives setup. Keep a daemon reaper waiting on
     # the detached child so Python neither leaks a zombie nor emits a
     # ResourceWarning when the local Popen object leaves scope.
@@ -23709,6 +24099,509 @@ def ensure_server_running(url, db_path):
     raise AttaccaError(
         "tried to start the server but %s/healthz did not come up — "
         "see the log at %s" % (url, log_path))
+
+
+# ---------------------------------------------------------------------------
+# Local server management: bind host, pidfile, restart, LAN URLs
+# ---------------------------------------------------------------------------
+
+BIND_HOST_ENV = "ATTACCA_BIND_HOST"
+ALLOWED_HOSTS_ENV = "ATTACCA_ALLOWED_HOSTS"
+LAN_BIND_HOST = "0.0.0.0"
+LOCAL_BIND_HOST = "127.0.0.1"
+
+
+def _valid_bind_host(value):
+    value = str(value or "").strip()
+    if value == "localhost":
+        return value
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return None
+
+
+def machine_bind_host(home=None):
+    """Return (bind_host, source) for servers this machine starts itself."""
+    env = _valid_bind_host(os.environ.get(BIND_HOST_ENV))
+    if env:
+        return env, "environment"
+    try:
+        machine, _ = _read_machine_config(home)
+    except AttaccaError:
+        machine = {}
+    configured = _valid_bind_host(machine.get("bind_host"))
+    if configured:
+        return configured, "machine"
+    return LOCAL_BIND_HOST, "default"
+
+
+def machine_config_update(updates, home=None):
+    """Atomically set top-level machine config keys, preserving the rest."""
+    path = machine_config_path(home)
+    lock_path = path.with_name(".%s.lock" % path.name)
+    with _MACHINE_CONFIG_THREAD_LOCK, _exclusive_config_lock(lock_path):
+        machine, _ = _read_machine_config(home)
+        changed = False
+        for key, value in updates.items():
+            if value is None:
+                changed = changed or key in machine
+                machine.pop(key, None)
+            elif machine.get(key) != value:
+                machine[key] = value
+                changed = True
+        if changed or not path.exists():
+            machine["version"] = MACHINE_CONFIG_SCHEMA_VERSION
+            machine["updated_at"] = now_iso()
+            _atomic_switch_write(path, _json_switch_bytes(machine), mode=0o600)
+    return {"ok": True, "changed": changed, "config_path": str(path)}
+
+
+def resolve_allowed_hosts(cli_values=None, home=None):
+    """Host names allowed for login-free requests: CLI + env + config."""
+    values = list(cli_values or [])
+    values.append(os.environ.get(ALLOWED_HOSTS_ENV) or "")
+    try:
+        machine, _ = _read_machine_config(home)
+    except AttaccaError:
+        machine = {}
+    configured = machine.get("allowed_hosts")
+    if isinstance(configured, list):
+        values.extend(str(item) for item in configured)
+    elif isinstance(configured, str):
+        values.append(configured)
+    return _local_access_runtime().normalize_allowed_hosts(values)
+
+
+def _wildcard_bind(host):
+    return str(host or "") in ("", "0.0.0.0", "::")
+
+
+def machine_lan_ipv4_addresses():
+    """Best-effort non-loopback IPv4 addresses; sends no network traffic."""
+    found = []
+
+    def add(value):
+        try:
+            address = ipaddress.ip_address(str(value).strip())
+        except ValueError:
+            return
+        if address.version == 4 and not address.is_loopback \
+                and not address.is_link_local and not address.is_unspecified \
+                and str(address) not in found:
+            found.append(str(address))
+
+    for probe in ("192.0.2.1", "10.255.255.255"):
+        sock = None
+        try:
+            # UDP connect only selects a route; no packet is sent.
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.connect((probe, 9))
+            add(sock.getsockname()[0])
+        except OSError:
+            pass
+        finally:
+            if sock is not None:
+                sock.close()
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None,
+                                       socket.AF_INET):
+            add(info[4][0])
+    except OSError:
+        pass
+    try:
+        # Linux: every local address, including secondary interfaces.
+        lines = Path("/proc/net/fib_trie").read_text().splitlines()
+        for index, line in enumerate(lines):
+            if "/32 host LOCAL" in line and index:
+                add(lines[index - 1].strip().split()[-1])
+    except (OSError, IndexError):
+        pass
+    return found
+
+
+def running_in_container():
+    if Path("/.dockerenv").exists() or Path("/run/.containerenv").exists():
+        return True
+    if os.environ.get("REMOTE_CONTAINERS") or os.environ.get("CODESPACES"):
+        return True
+    try:
+        cgroup = Path("/proc/1/cgroup").read_text()
+    except OSError:
+        return False
+    return any(marker in cgroup for marker in
+               ("docker", "containerd", "kubepods", "lxc", "podman"))
+
+
+def server_listen_urls(host, port):
+    """Human-usable URLs for a bind address; never 0.0.0.0."""
+    if _wildcard_bind(host):
+        return (["http://127.0.0.1:%d" % port] +
+                ["http://%s:%d" % (address, port)
+                 for address in machine_lan_ipv4_addresses()])
+    if ":" in str(host):
+        return ["http://[%s]:%d" % (host, port)]
+    return ["http://%s:%d" % (host, port)]
+
+
+def server_pidfile_path(db_path):
+    return Path(db_path).expanduser().resolve().parent / "server.pid"
+
+
+def server_setup_token_path(db_path):
+    return Path(db_path).expanduser().resolve().parent / "setup-token"
+
+
+def _write_private_file(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _atomic_switch_write(path, data, mode=0o600)
+
+
+def _remove_owned_file(path, predicate):
+    try:
+        path = Path(path)
+        if path.is_file() and not path.is_symlink() and predicate(path):
+            path.unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def read_server_pidfile(db_path):
+    path = server_pidfile_path(db_path)
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(value, dict) or not isinstance(value.get("pid"), int):
+        return None
+    return value
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+    try:
+        state = Path("/proc/%d/stat" % int(pid)).read_text().split(") ", 1)[1]
+        if state.startswith("Z"):
+            return False
+    except (OSError, IndexError):
+        pass
+    return True
+
+
+def _process_cmdline(pid):
+    try:
+        raw = Path("/proc/%d/cmdline" % int(pid)).read_bytes()
+        return [part.decode("utf-8", "replace")
+                for part in raw.split(b"\0") if part]
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "command=", "-p", str(int(pid))],
+                             capture_output=True, text=True, timeout=5)
+        return shlex.split(out.stdout.strip()) if out.returncode == 0 else []
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return []
+
+
+def _cmdline_serve_port(args):
+    if "serve" not in args:
+        return None
+    port = DEFAULT_PORT
+    for index, arg in enumerate(args):
+        if arg == "--port" and index + 1 < len(args):
+            try:
+                port = int(args[index + 1])
+            except ValueError:
+                return None
+        elif arg.startswith("--port="):
+            try:
+                port = int(arg.split("=", 1)[1])
+            except ValueError:
+                return None
+    return port
+
+
+def _is_attacca_serve_process(pid, port):
+    args = _process_cmdline(pid)
+    if not any(Path(arg).name == "attacca.py" for arg in args):
+        return False
+    return _cmdline_serve_port(args) == int(port)
+
+
+def find_attacca_serve_pids(port):
+    """PIDs of this user's `attacca.py serve` processes on one port."""
+    found = []
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return found
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    for entry in entries:
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            if uid is not None and entry.stat().st_uid != uid:
+                continue
+        except OSError:
+            continue
+        if _is_attacca_serve_process(int(entry.name), port):
+            found.append(int(entry.name))
+    return sorted(found)
+
+
+def server_health(url, timeout=2):
+    try:
+        import urllib.request as _rq
+        with _rq.urlopen(url.rstrip("/") + "/healthz", timeout=timeout) as resp:
+            value = json.loads(resp.read())
+        return value if isinstance(value, dict) and value.get("ok") else None
+    except Exception:
+        return None
+
+
+def _port_answers(port, timeout=0.5):
+    try:
+        with socket.create_connection(("127.0.0.1", int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _cli_command(*args, db_path=None):
+    parts = ["python3", shlex.quote(str(script_path()))]
+    if db_path is not None and Path(db_path).expanduser().resolve() != \
+            Path(DEFAULT_DB).expanduser().resolve():
+        parts += ["--db", shlex.quote(str(db_path))]
+    return " ".join(parts + [shlex.quote(str(arg)) for arg in args])
+
+
+def _local_server_url(home=None):
+    """The configured URL when it names this machine, else the default."""
+    url, _, _ = _effective_server_url(home)
+    parsed = urllib.parse.urlparse(url)
+    if parsed.hostname in ("127.0.0.1", "localhost", "::1"):
+        return url.rstrip("/"), parsed.port or DEFAULT_PORT
+    return DEFAULT_URL, DEFAULT_PORT
+
+
+def _configured_url_is_remote(home=None):
+    url, _, _ = _effective_server_url(home)
+    host = urllib.parse.urlparse(url).hostname
+    return url if host not in ("127.0.0.1", "localhost", "::1") else None
+
+
+def machine_server_status(db_path, home=None):
+    """Configured URL, bind host, running server and installed version."""
+    shown = machine_server_show(home)
+    bind_host, bind_source = machine_bind_host(home)
+    local_url, local_port = _local_server_url(home)
+    pidfile = read_server_pidfile(db_path)
+    running = None
+    if pidfile and _pid_alive(pidfile["pid"]):
+        running = {"pid": pidfile["pid"], "host": pidfile.get("host"),
+                   "port": pidfile.get("port"), "db": pidfile.get("db"),
+                   "version": pidfile.get("version"),
+                   "started_at": pidfile.get("started_at")}
+    health = server_health(shown["server_url"])
+    hint = None
+    running_version = (health or {}).get("version") or \
+        (running or {}).get("version")
+    if running_version and running_version != VERSION:
+        hint = ("running server is %s, older than installed code %s: run %s"
+                % (running_version, VERSION,
+                   _cli_command("server", "restart", db_path=db_path))) \
+            if _semver_tuple(running_version) < _semver_tuple(VERSION) else \
+            ("running server version %s differs from installed code %s: "
+             "run %s" % (running_version, VERSION,
+                         _cli_command("server", "restart", db_path=db_path)))
+    shown.update({
+        "installed_version": VERSION,
+        "bind_host": bind_host,
+        "bind_host_source": bind_source,
+        "lan_enabled": _wildcard_bind(bind_host) or
+        _local_access_runtime().network_exposed((bind_host, 0)),
+        "running": running,
+        "running_version": running_version,
+        "reachable": bool(health),
+        "pidfile": str(server_pidfile_path(db_path)),
+        "local_url": local_url,
+        "lan_urls": [url for url in server_listen_urls(
+            (running or {}).get("host") or bind_host, local_port)
+            if not url.startswith("http://127.")],
+        "hint": hint,
+    })
+    shown["setup_advice"] = []
+    running_host = (running or {}).get("host")
+    if running and running_host and not is_loopback_bind(running_host):
+        shown["setup_advice"] = local_server_setup_advice(
+            running.get("db") or db_path,
+            running.get("port") or local_port,
+            [url for url in server_listen_urls(
+                running_host, running.get("port") or local_port)
+             if not url.startswith("http://127.")])
+    return shown
+
+
+def _semver_tuple(value):
+    numbers = re.findall(r"\d+", str(value or "").split("+", 1)[0])
+    return tuple(int(item) for item in numbers[:3]) or (0,)
+
+
+def stop_local_server(db_path, port, timeout=5.0):
+    """Stop the verified pidfile server for ``db_path``; never kill blindly.
+
+    Returns {"stopped": bool, "pid": int|None, "manual": str|None}.
+    """
+    pidfile = read_server_pidfile(db_path)
+    if pidfile and _pid_alive(pidfile["pid"]) and _is_attacca_serve_process(
+            pidfile["pid"], pidfile.get("port") or port):
+        pid = pidfile["pid"]
+        old_port = int(pidfile.get("port") or port)
+        os.kill(pid, signal.SIGTERM)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if not _pid_alive(pid) and not _port_answers(old_port):
+                return {"stopped": True, "pid": pid, "manual": None}
+            time.sleep(0.1)
+        if _pid_alive(pid) and _is_attacca_serve_process(pid, old_port):
+            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+            for _ in range(30):
+                if not _pid_alive(pid):
+                    break
+                time.sleep(0.1)
+        deadline = time.time() + 2
+        while time.time() < deadline and _port_answers(old_port):
+            time.sleep(0.1)
+        return {"stopped": not _pid_alive(pid), "pid": pid, "manual": None}
+    if not _port_answers(port):
+        return {"stopped": False, "pid": None, "manual": None}
+    health = server_health("http://127.0.0.1:%d" % port)
+    what = ("an Attacca server (version %s)" % health.get("version")
+            if health else "another program")
+    candidates = find_attacca_serve_pids(port)
+    lines = ["%s is answering on port %d, but it has no verified pidfile"
+             " (%s), so it was not stopped automatically." %
+             (what, port, server_pidfile_path(db_path))]
+    if candidates:
+        lines.append("It looks like PID %s. Stop it: kill %s  (or press "
+                     "Ctrl+C in the terminal running it)." %
+                     (", ".join(map(str, candidates)),
+                      " ".join(map(str, candidates))))
+    else:
+        lines.append("Find it with: lsof -i :%d   (or: ps aux | grep "
+                     "'attacca.py.*serve'), then stop it (Ctrl+C in its "
+                     "terminal, or kill PID)." % port)
+    lines.append("Then run: %s" % _cli_command("server", "restart",
+                                               db_path=db_path))
+    return {"stopped": False, "pid": None, "manual": "\n".join(lines)}
+
+
+def restart_local_server(db_path, bind_host=None, port=None, home=None):
+    """Restart (or start) this machine's background server.
+
+    The step after updating Attacca so the new code runs, and after
+    changing the bind host with ``server lan`` / ``server local``.
+    """
+    db_path = Path(db_path).expanduser().resolve()
+    local_url, url_port = _local_server_url(home)
+    pidfile = read_server_pidfile(db_path) or {}
+    if pidfile and not _pid_alive(pidfile.get("pid")):
+        pidfile = {}
+    remote = _configured_url_is_remote(home)
+    if remote and not pidfile and port is None:
+        return {"ok": False, "restarted": False, "db": str(db_path),
+                "port": url_port, "host": bind_host,
+                "manual": ("this machine's clients use the server at %s, which "
+                           "is not on this machine; run this command on the "
+                           "server's computer (or pass --port to manage a "
+                           "local server here)" % remote)}
+    old_port = int(pidfile.get("port") or url_port)
+    new_port = int(port or old_port)
+    if bind_host is None:
+        configured, source = machine_bind_host(home)
+        bind_host = configured if source != "default" else (
+            pidfile.get("host") or configured)
+    if pidfile.get("db"):
+        db_path = Path(pidfile["db"]).expanduser().resolve()
+    # Check the new port before stopping anything: a refused restart must
+    # leave the running server exactly as it was.
+    if new_port != old_port and _port_answers(new_port):
+        return {"ok": False, "restarted": False, "unchanged": True,
+                "manual": "port %d is already in use; choose another --port"
+                          " (the running server was left unchanged)"
+                          % new_port,
+                "db": str(db_path), "port": new_port, "host": bind_host}
+    stopped = stop_local_server(db_path, old_port)
+    if stopped["manual"]:
+        return {"ok": False, "restarted": False, "unchanged": True,
+                "manual": stopped["manual"],
+                "db": str(db_path), "port": old_port, "host": bind_host}
+    allow_hosts = [str(name) for name in (pidfile.get("allow_hosts") or [])
+                   if isinstance(name, str)]
+    url = "http://127.0.0.1:%d" % new_port
+    started = ensure_server_running(url, db_path, bind_host=bind_host,
+                                    allowed_hosts=allow_hosts)
+    health = server_health(url) or {}
+    return {"ok": True, "restarted": bool(stopped["stopped"]),
+            "previous_pid": stopped["pid"], "started": started,
+            "url": url, "host": bind_host, "port": new_port,
+            "db": str(db_path), "version": health.get("version"),
+            "configured_url": local_url,
+            "url_port_changed": new_port != url_port,
+            "allow_hosts": allow_hosts,
+            "lan_urls": [item for item in server_listen_urls(
+                bind_host, new_port) if not item.startswith("http://127.")]}
+
+
+def _local_server_auth_status(port, timeout=3):
+    """This machine's server's public /v1/auth/status, or None."""
+    try:
+        import urllib.request as _rq
+        opener = _rq.build_opener(_rq.ProxyHandler({}))
+        request = _rq.Request("http://127.0.0.1:%d/v1/auth/status" % int(port),
+                              headers={"Accept": "application/json"})
+        with opener.open(request, timeout=timeout) as resp:
+            value = json.loads(resp.read())
+        return value if isinstance(value, dict) else None
+    except Exception:
+        return None
+
+
+def local_server_setup_advice(db_path, port, lan_urls):
+    """Setup-link and login advice for a LAN-bound server on this machine.
+
+    The setup-token link is shown only while the server is in first-run
+    (pending) or login-free local mode, the only modes where it does
+    anything; the login recommendation only while login is off.
+    """
+    status = _local_server_auth_status(port)
+    if not status:
+        return []
+    lines = []
+    if status.get("access_mode") in ("pending", "local"):
+        try:
+            token = server_setup_token_path(db_path).read_text().strip()
+        except OSError:
+            token = None
+        if token:
+            link = (lan_urls[0] if lan_urls
+                    else "http://<this machine's IP>:%d" % int(port))
+            lines.append("set up / create an account from another device: "
+                         "%s/app?setup_token=%s" % (link, token))
+    if status.get("authentication_required") is False:
+        lines.append("Recommended on a LAN: turn on login protection in "
+                     "Settings -> Accounts.")
+    return lines
 
 
 def codex_config_dir(home=None):
@@ -26814,6 +27707,104 @@ def managed_law_payload(project_id=None, db_path=None):
     }
 
 
+def _print_server_status(status):
+    print("Attacca server URL (clients on this machine): %s  [%s]" %
+          (status["server_url"], status["source"]))
+    print("Bind host: %s  [%s]%s" % (
+        status["bind_host"], status["bind_host_source"],
+        "  (reachable from your LAN)" if status["lan_enabled"]
+        else "  (this machine only)"))
+    running = status.get("running")
+    if running:
+        print("Running server: pid %s on %s:%s, version %s, db %s" % (
+            running["pid"], running.get("host"), running.get("port"),
+            running.get("version"), running.get("db")))
+    elif status["reachable"]:
+        print("Running server: answering at %s (version %s; started "
+              "without a pidfile)" % (status["server_url"],
+                                      status["running_version"]))
+    else:
+        print("Running server: not reachable at %s" % status["server_url"])
+    print("Installed code version: %s" % status["installed_version"])
+    if status["lan_enabled"] and status["lan_urls"]:
+        print("LAN URLs: %s" % ", ".join(u + "/app" for u in status["lan_urls"]))
+    for line in status.get("setup_advice") or []:
+        print(line[:1].upper() + line[1:])
+    print("Machine config: %s" % status["config_path"])
+    if status.get("hint"):
+        print("Hint: %s" % status["hint"])
+
+
+def _server_manage_command(args, db_path):
+    command = args.server_cmd or "show"
+    if command in ("show", "status"):
+        status = machine_server_status(db_path)
+        if args.json:
+            print(json.dumps(status, indent=2, ensure_ascii=False))
+        else:
+            _print_server_status(status)
+        return 0
+    bind_host = None
+    if command in ("lan", "local"):
+        bind_host = LAN_BIND_HOST if command == "lan" else LOCAL_BIND_HOST
+        env_host = _valid_bind_host(os.environ.get(BIND_HOST_ENV))
+        machine_config_update({"bind_host": bind_host})
+        if env_host and env_host != bind_host:
+            print("note: %s=%s overrides the saved bind host for servers "
+                  "this shell starts" % (BIND_HOST_ENV, env_host),
+                  file=sys.stderr)
+    result = restart_local_server(db_path, bind_host=bind_host,
+                                  port=getattr(args, "port", None))
+    if args.json:
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0 if result["ok"] else 2
+    if not result["ok"]:
+        if bind_host:
+            print("Saved bind host %s; it applies the next time the server "
+                  "starts%s." % (bind_host, " (the running server was not "
+                                  "changed)" if result.get("unchanged")
+                                  else ""))
+        print(result["manual"], file=sys.stderr)
+        return 2
+    started = result["started"]
+    action = "restarted" if result["restarted"] else (
+        "started" if started.get("started") else "already running")
+    print("Attacca server %s: %s (version %s, bind %s)" % (
+        action, result["url"], result["version"], result["host"]))
+    if started.get("log"):
+        print("  log: %s" % started["log"])
+    if result["url_port_changed"]:
+        print("  Clients on this machine still use %s. Switch them with: %s"
+              % (result["configured_url"],
+                 _cli_command("server", "set", result["url"],
+                              "--same-server", db_path=db_path)))
+    lan_bind = not is_loopback_bind(result["host"])
+    if lan_bind:
+        urls = result["lan_urls"]
+        if urls:
+            for url in urls:
+                print("  on your LAN: %s/app" % url)
+        else:
+            print("  on your LAN: http://<this machine's IP>:%d/app"
+                  % result["port"])
+        if running_in_container():
+            print("  note: inside a container, other devices use the HOST's "
+                  "IP and the port published/forwarded to this container.")
+        advice = local_server_setup_advice(result["db"], result["port"],
+                                           urls)
+        for line in advice:
+            if line.startswith("set up"):
+                print("  %s" % line)
+        print("  Other computers' AI clients: attacca server set %s" % (
+            urls[0] if urls else "http://LAN-IP:%d" % result["port"]))
+        for line in advice:
+            if not line.startswith("set up"):
+                print("  %s" % line)
+    elif command == "local":
+        print("  Reachable from this machine only.")
+    return 0
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="attacca.py",
@@ -27033,7 +28024,17 @@ def build_parser():
     p = sub.add_parser("serve", help="host the attacca server "
                                      "(REST API + MCP over HTTP) — the app "
                                      "owns the state; tools are clients")
-    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--host", default="127.0.0.1",
+                   help="bind address (default 127.0.0.1: this machine only)")
+    p.add_argument("--lan", action="store_true",
+                   help="listen on every network interface (same as --host "
+                        "0.0.0.0) so phones and other computers on your LAN "
+                        "can connect; turn on login protection")
+    p.add_argument("--allow-host", action="append", default=[],
+                   metavar="NAME",
+                   help="also accept this host name (e.g. mybox.local) for "
+                        "login-free and setup requests; repeatable. IP "
+                        "addresses and localhost are always accepted")
     p.add_argument("--port", type=int, default=DEFAULT_PORT)
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--auth", action="store_true",
@@ -27070,9 +28071,24 @@ def build_parser():
     wsub.add_parser("stop", help="stop this machine's watcher daemon")
 
     p = sub.add_parser(
-        "server", help="show or switch this machine's hosted Attacca URL")
+        "server", help="show, switch, restart or LAN-enable this machine's "
+                       "Attacca server")
     ssub = p.add_subparsers(dest="server_cmd")
-    ssub.add_parser("show", help="show the effective machine server URL")
+    ssub.add_parser("show", help="show the server URL, bind host, running "
+                                 "version and installed version")
+    ssub.add_parser("status", help="same as show")
+    for name, text in (
+            ("lan", "listen on every network interface (0.0.0.0) so other "
+                    "devices on your LAN can connect; remembered, restarts "
+                    "the background server"),
+            ("local", "listen on 127.0.0.1 only (the default); remembered, "
+                      "restarts the background server"),
+            ("restart", "restart the background server with the current "
+                        "settings (run this after updating Attacca)")):
+        pl = ssub.add_parser(name, help=text)
+        pl.add_argument("--port", type=int, default=None,
+                        help="port to serve on (default: the running or "
+                             "configured port)")
     ps = ssub.add_parser(
         "set", help="atomically rewire installed clients and watcher state")
     ps.add_argument("url", help="new http:// or https:// Attacca base URL")
@@ -27409,11 +28425,12 @@ def _cli_main(argv=None, setup_stack=None, recovery=None):
             "current Attacca MCP proxy")
 
     if args.command == "serve":
-        run_server(db_path, host=args.host, port=args.port,
-                   default_project=default_project, verbose=args.verbose,
-                   auth=args.auth, auth_mode=args.auth_mode,
-                   allow_self_registration=args.allow_self_registration)
-        return 0
+        return run_server(db_path, host=LAN_BIND_HOST if args.lan else args.host,
+                          port=args.port,
+                          default_project=default_project, verbose=args.verbose,
+                          auth=args.auth, auth_mode=args.auth_mode,
+                          allow_self_registration=args.allow_self_registration,
+                          allowed_hosts=args.allow_host)
 
     if args.command == "connect":
         run_connect_proxy(url=args.url,
@@ -27442,6 +28459,10 @@ def _cli_main(argv=None, setup_stack=None, recovery=None):
             actor=args.actor or os.environ.get(ENV_ACTOR), runtime=runtime)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0 if result.get("ok", True) else 2
+
+    if args.command == "server" and (args.server_cmd or "show") in (
+            "show", "status", "lan", "local", "restart"):
+        return _server_manage_command(args, db_path)
 
     if args.command == "server":
         server_cmd = args.server_cmd or "show"

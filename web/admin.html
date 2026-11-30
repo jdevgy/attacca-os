@@ -29,6 +29,7 @@
     }
 
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
 
     html { scroll-behavior: smooth; }
 
@@ -340,6 +341,7 @@
     .form-grid .wide { grid-column: 1 / -1; }
     .field { display: grid; gap: 6px; }
     .field label { color: var(--muted); font-size: 12px; font-weight: 650; }
+    .help { color: var(--faint); font-size: 12px; }
     .field .help { color: var(--faint); font-size: 11px; }
 
     input, textarea, select {
@@ -371,7 +373,7 @@
     .filterbar input { flex: 1 1 230px; }
     .filterbar select { width: auto; min-width: 140px; }
 
-    .room-feed, .history-feed {
+    .history-feed {
       display: grid;
       align-content: start;
       gap: 12px;
@@ -392,6 +394,130 @@
     .message-actor { font-weight: 720; }
     .message-body { white-space: pre-wrap; overflow-wrap: anywhere; }
     .message-foot { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 9px; color: var(--faint); font: 10px/1.4 var(--mono); }
+
+    /* Room: one full-height chat column (header, search, list, composer). */
+    .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+    main:has(> #room-chat) { padding-top: 14px; padding-bottom: 14px; }
+    .chat > * { flex: 0 0 auto; min-width: 0; }
+    .chat > .chat-body { flex: 1 1 auto; min-height: 0; }
+    .chat {
+      display: flex;
+      flex-direction: column;
+      height: calc(100vh - var(--chrome-h, 72px) - 28px);
+      height: calc(100dvh - var(--chrome-h, 72px) - 28px);
+      min-height: 420px;
+      min-width: 0;
+      overflow: hidden;
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      background: linear-gradient(180deg, rgba(255,255,255,.012), transparent 30%), var(--panel);
+    }
+    .chat-head { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 9px 12px 9px 14px; border-bottom: 1px solid var(--line); }
+    .chat-convo { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; }
+    .chat-convo-icon { flex: 0 0 auto; display: grid; place-items: center; width: 30px; height: 30px; border: 1px solid var(--line-strong); border-radius: 9px; color: var(--green); font: 700 13px/1 var(--mono); }
+    .chat-convo .badge { flex: 0 0 auto; white-space: nowrap; }
+    .chat-convo select { flex: 0 1 auto; width: auto; min-width: 0; max-width: 100%; min-height: 36px; padding: 4px 26px 4px 8px; border-color: transparent; background-color: transparent; font-weight: 720; font-size: 15px; text-overflow: ellipsis; }
+    .chat-convo select:hover { border-color: var(--line-strong); }
+    .chat-count { flex: 0 0 auto; color: var(--faint); font: 10px/1.3 var(--mono); white-space: nowrap; }
+    .chat-head-actions { display: flex; flex: 0 0 auto; align-items: center; gap: 6px; }
+    .chat-menu { position: relative; }
+    .chat-menu > summary { display: grid; place-items: center; width: 36px; height: 36px; border: 1px solid var(--line-strong); border-radius: 10px; color: var(--muted); background: var(--panel-2); list-style: none; cursor: pointer; font-size: 18px; line-height: 1; }
+    .chat-menu > summary::-webkit-details-marker { display: none; }
+    .chat-menu[open] > summary { color: var(--ink); border-color: #52665b; }
+    .chat-menu-panel { position: absolute; z-index: 30; top: calc(100% + 6px); right: 0; display: grid; gap: 12px; width: min(400px, calc(100vw - 24px)); max-height: min(70vh, 560px); overflow: auto; padding: 14px; border: 1px solid var(--line-strong); border-radius: 13px; background: #121815; box-shadow: var(--shadow); }
+    .chat-menu-panel p { margin: 0; }
+    .chat-alert { margin: 10px 14px 0; }
+    .chat-search { padding: 10px 14px; border-bottom: 1px solid var(--line); }
+    .chat-search-box { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 3px 5px 3px 14px; border: 1px solid var(--line-strong); border-radius: 999px; background: #0c100e; transition: border-color .15s, box-shadow .15s; }
+    .chat-search-box:focus-within { border-color: var(--green-strong); box-shadow: 0 0 0 3px rgba(99,215,147,.08); }
+    .chat-search-box .search-icon { flex: 0 0 auto; color: var(--faint); font-size: 16px; }
+    .chat-search-box input { flex: 1 1 auto; min-width: 0; min-height: 36px; padding: 0; border: 0; background: transparent; box-shadow: none; }
+    .chat-search-box input:focus, .chat-search-box input:hover { border: 0; box-shadow: none; }
+    .chat-search-box input::-webkit-search-cancel-button { display: none; }
+    .chat-search-clear { flex: 0 0 auto; min-height: 30px; padding: 0 10px; border: 0; border-radius: 999px; color: var(--muted); background: var(--panel-3); font-size: 12px; }
+    .chat-search-clear[hidden] { display: none; }
+    kbd { padding: 2px 6px; border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: 5px; color: var(--faint); background: rgba(255,255,255,.02); font: 10px/1.3 var(--mono); }
+    .chat-search-box kbd { flex: 0 0 auto; margin-right: 6px; }
+    .chat-search-status:empty { display: none; }
+    .chat-search-status { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-top: 8px; color: var(--muted); font-size: 12px; }
+    .chat-search-status strong { color: var(--amber); }
+    .chat-pending-wrap:empty { display: none; }
+    .chat-pending { border-bottom: 1px solid var(--line); background: rgba(243,199,117,.045); }
+    .chat-pending > summary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: 40px; padding: 7px 14px; color: #e8cf9c; font-weight: 650; list-style: none; cursor: pointer; }
+    .chat-pending > summary::-webkit-details-marker { display: none; }
+    .chat-pending > summary::after { content: "▾"; margin-left: auto; color: var(--faint); }
+    .chat-pending[open] > summary::after { content: "▴"; }
+    .chat-pending-dot { width: 8px; height: 8px; border-radius: 99px; background: var(--amber); box-shadow: 0 0 0 4px rgba(243,199,117,.12); }
+    .chat-pending-body { max-height: min(46vh, 460px); overflow: auto; padding: 0 14px 14px; }
+    .chat-body { position: relative; display: grid; grid-template-rows: minmax(0, 1fr); min-height: 0; }
+    .chat-feed { position: relative; display: flex; flex-direction: column; min-height: 0; overflow-x: hidden; overflow-y: auto; padding: 10px 10px 12px; overscroll-behavior: contain; scrollbar-gutter: stable; }
+    .chat-feed:focus-visible { outline-offset: -2px; }
+    .chat-spacer { flex: 1 1 auto; }
+    .chat-older { display: grid; place-items: center; min-height: 34px; padding: 4px 0 10px; color: var(--faint); font-size: 12px; text-align: center; }
+    .chat-older:empty { display: none; }
+    .chat-sentinel { height: 1px; flex: 0 0 auto; }
+    .chat-empty { margin: auto; }
+    .chat-new-pill { position: absolute; z-index: 5; left: 50%; bottom: 12px; transform: translateX(-50%); min-height: 34px; padding: 0 14px; border: 1px solid rgba(165,242,194,.4); border-radius: 999px; color: #07110b; background: var(--green); box-shadow: var(--shadow); font-weight: 720; font-size: 12px; }
+    .chat-new-pill[hidden] { display: none; }
+    .msg { display: grid; grid-template-columns: 34px minmax(0, 1fr); gap: 0 10px; padding: 6px 8px; border-radius: 12px; scroll-margin: 60px; }
+    .msg:hover, .msg:focus-within { background: rgba(255,255,255,.018); }
+    .msg.cont { padding-top: 1px; }
+    .msg.cont .msg-avatar, .msg.cont .msg-head { display: none; }
+    .msg.flash { animation: msg-flash 1.6s ease-out; }
+    @keyframes msg-flash { from { background: rgba(243,199,117,.16); } }
+    .msg-day { grid-column: 1 / -1; display: flex; align-items: center; gap: 10px; margin: 10px 0 8px; color: var(--faint); font: 10px/1.3 var(--mono); text-transform: uppercase; letter-spacing: .1em; }
+    .msg-day::before, .msg-day::after { content: ""; flex: 1 1 auto; height: 1px; background: var(--line); }
+    .msg-avatar { grid-column: 1; grid-row: span 4; display: grid; place-items: center; width: 34px; height: 34px; margin-top: 2px; border-radius: 99px; color: #07110b; background: hsl(var(--hue, 150) 55% 72%); font: 760 14px/1 var(--sans); user-select: none; }
+    .msg.ai .msg-avatar { border: 1px solid hsl(var(--hue, 150) 45% 38%); border-radius: 10px; color: hsl(var(--hue, 150) 85% 82%); background: hsl(var(--hue, 150) 40% 17%); }
+    .msg-main { grid-column: 2; min-width: 0; }
+    .msg-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
+    .msg-name { min-width: 0; font-weight: 720; overflow-wrap: anywhere; }
+    .msg-tag { padding: 1px 5px; border: 1px solid var(--line-strong); border-radius: 5px; color: var(--muted); font: 9px/1.4 var(--mono); text-transform: uppercase; letter-spacing: .08em; }
+    .msg.ai .msg-tag { color: var(--purple); border-color: rgba(200,169,255,.3); }
+    .msg.human .msg-tag { color: var(--green); border-color: rgba(165,242,194,.28); }
+    .msg-runby { color: var(--faint); font-size: 11px; overflow-wrap: anywhere; }
+    .msg-time { color: var(--faint); font-size: 11px; white-space: nowrap; }
+    .msg-bubble { width: fit-content; max-width: min(820px, 100%); margin-top: 3px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 4px 14px 14px 14px; background: var(--panel-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+    .msg.cont .msg-bubble { border-radius: 14px; }
+    .msg.ai .msg-bubble { border-color: rgba(200,169,255,.15); background: rgba(200,169,255,.045); }
+    .msg.mine .msg-bubble { border-color: rgba(99,215,147,.26); background: rgba(99,215,147,.085); }
+    .msg.attention .msg-bubble { box-shadow: inset 3px 0 0 var(--amber); }
+    .msg-bubble .mention { color: var(--blue); font-weight: 650; }
+    .msg-bubble mark, .chat-search-status mark { padding: 0 2px; border-radius: 3px; color: #fff5dc; background: rgba(243,199,117,.32); }
+    .msg-reply-ref { display: block; max-width: min(820px, 100%); margin: 3px 0 0; padding: 2px 0 2px 9px; border: 0; border-left: 2px solid var(--line-strong); color: var(--muted); background: transparent; font-size: 12px; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
+    .msg-reply-ref:hover { color: var(--ink); border-left-color: var(--green-strong); }
+    .msg-line { display: flex; align-items: flex-end; gap: 6px; min-width: 0; }
+    .msg-line .msg-bubble { flex: 0 1 auto; min-width: 0; }
+    .msg-line .msg-actions { margin-left: 0; align-self: center; }
+    .msg-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; margin-top: 4px; }
+    .msg-foot .chip, .msg-foot .badge { min-height: 20px; padding: 1px 7px; font-size: 10px; overflow-wrap: anywhere; }
+    .msg-foot .chip.attention { color: var(--amber); border-color: rgba(243,199,117,.35); }
+    .msg-actions { display: inline-flex; gap: 2px; margin-left: auto; opacity: 0; transition: opacity .12s; }
+    .msg:hover .msg-actions, .msg:focus-within .msg-actions { opacity: 1; }
+    .msg-actions button { min-height: 26px; padding: 0 8px; border: 1px solid transparent; border-radius: 7px; color: var(--muted); background: transparent; font-size: 11px; }
+    .msg-actions button:hover { color: var(--ink); border-color: var(--line-strong); background: var(--panel-3); }
+    .chat-composer { padding: 10px 14px 12px; padding-bottom: calc(12px + env(safe-area-inset-bottom, 0px)); border-top: 1px solid var(--line); background: rgba(9,12,11,.55); }
+    .chat-composer .notice { margin: 0; }
+    .composer-reply { display: flex; align-items: center; gap: 8px; min-width: 0; margin-bottom: 7px; padding: 5px 6px 5px 10px; border-left: 2px solid var(--green-strong); border-radius: 6px; color: var(--muted); background: rgba(99,215,147,.05); font-size: 12px; }
+    .composer-reply[hidden] { display: none; }
+    .composer-reply span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .composer-reply button { flex: 0 0 auto; width: 28px; min-height: 28px; border: 0; border-radius: 7px; color: var(--muted); background: transparent; }
+    .composer-box { display: flex; align-items: flex-end; gap: 6px; min-width: 0; padding: 5px; border: 1px solid var(--line-strong); border-radius: 16px; background: #0c100e; transition: border-color .15s, box-shadow .15s; }
+    .composer-box:focus-within { border-color: var(--green-strong); box-shadow: 0 0 0 3px rgba(99,215,147,.08); }
+    .composer-box textarea { flex: 1 1 auto; min-width: 0; min-height: 40px; max-height: 40vh; padding: 9px 4px; border: 0; background: transparent; box-shadow: none; resize: none; line-height: 1.45; }
+    .composer-box textarea:focus, .composer-box textarea:hover { border: 0; box-shadow: none; }
+    .composer-box textarea::placeholder { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .composer-toggle { flex: 0 0 auto; width: 40px; height: 40px; border: 1px solid transparent; border-radius: 11px; color: var(--muted); background: transparent; font-size: 18px; }
+    .composer-toggle:hover, .composer-toggle[aria-expanded="true"] { color: var(--ink); border-color: var(--line-strong); background: var(--panel-3); }
+    .composer-send { flex: 0 0 auto; min-width: 64px; height: 40px; border-radius: 11px; }
+    .composer-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; margin-top: 6px; color: var(--faint); font-size: 11px; }
+    .composer-status { min-width: 0; overflow-wrap: anywhere; }
+    .composer-status.error { color: #ffb5a6; }
+    .composer-status:empty::before { content: "\00a0"; }
+    .composer-options { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px 12px; margin-top: 10px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: rgba(255,255,255,.012); max-height: 40vh; max-height: 40dvh; overflow-y: auto; overscroll-behavior: contain; }
+    .composer-options[hidden] { display: none; }
+    .composer-options .wide { grid-column: 1 / -1; }
+    .composer-options input, .composer-options select { min-height: 38px; }
 
     .timeline { position: relative; display: grid; gap: 0; }
     .timeline::before { content: ""; position: absolute; left: 5px; top: 9px; bottom: 9px; width: 1px; background: var(--line); }
@@ -436,13 +562,27 @@
     code { color: #c9e5d4; font-family: var(--mono); }
     pre.code-block { margin: 0; padding: 13px; overflow: auto; border: 1px solid var(--line); border-radius: 9px; color: #b8c5bf; background: #090c0b; font: 11px/1.55 var(--mono); white-space: pre-wrap; word-break: break-word; }
 
+    /* Overflow hardening: long ids, names and selects never widen the page. */
+    .page-head > div, .card-head > *, .list-row > *, .cluster > *, .grid > *, .task-top > *, .decision-top > *, .workspace-top > *, .bridge-panel-head > *, .notice > div, .field, .form-grid > * { min-width: 0; }
+    .page-head h1, .card-head h2, .card-head h3, .notice, .list-title, .help, .muted { overflow-wrap: anywhere; }
+    select, input, textarea { max-width: 100%; }
+    code { overflow-wrap: anywhere; }
+    .badge, .chip { overflow-wrap: anywhere; }
+    .card-head { flex-wrap: wrap; }
+    .form-actions { flex-wrap: wrap; }
+    pre, .event-payload { max-width: 100%; }
+
     @media (max-width: 1050px) {
       .grid.metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .grid.main-side { grid-template-columns: 1fr; }
     }
 
     @media (max-width: 780px) {
-      .shell { grid-template-columns: 1fr; }
+      .shell { grid-template-columns: minmax(0, 1fr); }
+      /* Stacked: the nav row keeps its own height (an auto row would be
+         stretched by min-height: 100vh and inflate --chrome-h). */
+      .shell { grid-template-rows: auto minmax(0, 1fr); align-content: start; }
+      .sidebar, .nav, .workspace { min-width: 0; }
       .sidebar { position: sticky; height: auto; padding: 10px 12px; border-right: 0; border-bottom: 1px solid var(--line); }
       .brand { display: none; }
       .nav-label, .sidebar-foot { display: none; }
@@ -456,7 +596,31 @@
       .page-head { align-items: flex-start; flex-direction: column; }
       .grid.two, .form-grid { grid-template-columns: 1fr; }
       .form-grid .wide { grid-column: auto; }
-      .room-feed, .history-feed { min-height: 56vh; max-height: 72vh; }
+      .history-feed { min-height: 56vh; max-height: 72vh; }
+      input, select, textarea { font-size: 16px; }
+      .chat-search-box input, .composer-box textarea { font-size: 16px; }
+      main:has(> #room-chat) { padding: 0; }
+      .chat { height: calc(100vh - var(--chrome-h, 121px)); height: calc(100dvh - var(--chrome-h, 121px)); min-height: 320px; border-width: 0; border-radius: 0; }
+      .chat-head { gap: 6px; padding: 6px 8px 6px 10px; }
+      .chat-convo-icon, .chat-count { display: none; }
+      .chat-convo select { font-size: 15px; padding-left: 4px; }
+      .chat-head-actions .button.small { min-height: 36px; }
+      .chat-search { padding: 8px 10px; }
+      .chat-search-box kbd { display: none; }
+      .chat-feed { padding: 8px 6px 10px; }
+      .msg { grid-template-columns: 30px minmax(0, 1fr); gap: 0 8px; padding: 5px 6px; }
+      .msg-avatar { width: 30px; height: 30px; font-size: 13px; }
+      .msg-actions button { min-height: 40px; min-width: 40px; margin: -9px 0; }
+      .chat-older .button, .chat-search-clear, .composer-reply button { min-height: 40px; }
+      .chat-composer { padding: 8px 10px 10px; padding-bottom: calc(10px + env(safe-area-inset-bottom, 0px)); }
+      .composer-hint { display: none; }
+      .composer-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .chat-pending > summary { padding: 7px 10px; }
+      .chat-pending-body { padding: 0 10px 12px; }
+      .filterbar select { min-width: 0; flex: 1 1 140px; }
+      .project-switcher { flex: 1 1 auto; }
+      .project-switcher select { max-width: 100%; }
+      .card-head, .card-body { padding-left: 14px; padding-right: 14px; }
       .feed-toolbar, .feed-pagination { align-items: stretch; }
       .feed-pagination { width: 100%; }
       .feed-pagination .button { flex: 1 1 90px; }
@@ -466,12 +630,33 @@
       .event-payload { margin-left: 0; }
     }
 
+    /* Phone landscape / very short screens: the top bars scroll away and
+       the chat fills the screen, so the composer is never below the fold. */
+    @media (max-width: 780px) and (max-height: 520px) {
+      .sidebar, .topbar { position: static; }
+      .chat { height: 100vh; height: 100dvh; min-height: 0; }
+      .chat-head { padding-top: 3px; padding-bottom: 3px; }
+      .chat-search { padding: 4px 10px; }
+      .chat-search-box input { min-height: 32px; }
+      .composer-options { max-height: 45vh; max-height: 45dvh; }
+    }
+
     @media (max-width: 480px) {
       .grid.metrics { grid-template-columns: 1fr; }
       .metric { min-height: 105px; }
       .top-actions .button { display: none; }
       .task-top, .decision-top, .workspace-top { flex-direction: column; }
       .list-row { grid-template-columns: 1fr; gap: 8px; }
+      main { padding-left: 12px; padding-right: 12px; }
+      .composer-options { grid-template-columns: 1fr; }
+      .composer-send { min-width: 56px; }
+      .chat-head-actions .unread-label, .chat-convo .badge { display: none; }
+      .msg-runby { display: none; }
+    }
+    @media (hover: none) {
+      .msg-actions { opacity: 1; }
+      .msg.cont .msg-line .msg-actions { display: none; }
+      .msg.cont.actions-open .msg-line .msg-actions { display: inline-flex; }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -589,6 +774,205 @@
         return Boolean(force || previousKey !== nextKey || previousHtml !== nextHtml);
       }
       // TESTABLE_FEED_HELPERS:END
+
+      // Room chat model. The server pages newest-first with offsets; the chat
+      // keeps one de-duplicated, chronological window that starts with the
+      // newest page and grows upward one page at a time. Room history is
+      // append-only, so "messages older than the oldest loaded one" is a
+      // stable count that locates the next older page even while new
+      // messages arrive.
+      // TESTABLE_ROOM_CHAT_HELPERS:BEGIN
+      const ROOM_SEARCH_DEBOUNCE_MS = 300;
+      const ROOM_GROUP_WINDOW_MS = 5 * 60 * 1000;
+
+      function newRoomChatState(scopeKey = "") {
+        return { scopeKey, messages: [], total: 0, unfilteredTotal: 0,
+          olderRemaining: 0, newestSeq: 0, loaded: false, loadingOlder: false,
+          olderError: "", followNewest: true, newCount: 0, lastResponse: null,
+          lastAdded: 0, lastReset: false };
+      }
+
+      function roomSeq(message) { return Number(message?.seq) || 0; }
+
+      function mergeRoomMessages(existing, incoming) {
+        const bySeq = new Map();
+        for (const message of existing || []) if (roomSeq(message)) bySeq.set(roomSeq(message), message);
+        for (const message of incoming || []) if (roomSeq(message)) bySeq.set(roomSeq(message), message);
+        return [...bySeq.values()].sort((left, right) => roomSeq(left) - roomSeq(right));
+      }
+
+      function roomResponseRows(response) {
+        return Array.isArray(response?.messages) ? response.messages : [];
+      }
+
+      function roomCount(value, fallback = 0) {
+        const number = Number(value);
+        return Number.isFinite(number) && number >= 0 ? number : fallback;
+      }
+
+      // Merge the newest server page (offset 0) into the chat window.
+      function reduceRoomLatest(chat, response, scopeKey) {
+        const rows = roomResponseRows(response);
+        const total = roomCount(response?.total, rows.length);
+        const unfilteredTotal = roomCount(response?.unfiltered_total, total);
+        const newest = rows.reduce((max, row) => Math.max(max, roomSeq(row)), 0);
+        const oldest = rows.reduce((min, row) => Math.min(min, roomSeq(row) || Infinity), Infinity);
+        const current = chat && chat.loaded && chat.scopeKey === scopeKey ? chat : null;
+        const fresh = () => ({
+          ...newRoomChatState(scopeKey),
+          followNewest: current ? current.followNewest : true,
+          messages: mergeRoomMessages([], rows), total, unfilteredTotal,
+          olderRemaining: Math.max(0, total - rows.length), newestSeq: newest,
+          loaded: true, lastResponse: response, lastReset: true
+        });
+        if (!current) return { ...fresh(), lastAdded: 0 };
+        if (current.lastResponse === response) return current;
+        const added = rows.filter(row => roomSeq(row) > current.newestSeq).length;
+        const known = current.messages.length + current.olderRemaining;
+        const overlaps = !rows.length || !current.messages.length || oldest <= current.newestSeq;
+        if (!overlaps && total - rows.length > known) {
+          // More arrived than one page holds: restart at the newest page
+          // rather than showing a silent gap.
+          const next = fresh();
+          next.newCount = current.followNewest ? 0 : current.newCount + added;
+          next.lastAdded = added;
+          return next;
+        }
+        return {
+          ...current,
+          messages: mergeRoomMessages(current.messages, rows),
+          total: Math.max(current.total, total),
+          unfilteredTotal: Math.max(current.unfilteredTotal, unfilteredTotal),
+          newestSeq: Math.max(current.newestSeq, newest),
+          newCount: current.followNewest ? 0 : current.newCount + added,
+          lastResponse: response, lastAdded: added, lastReset: false
+        };
+      }
+
+      // Offset of the next older page in the newest-first server ordering.
+      function roomOlderOffset(chat) {
+        return Math.max(0, roomCount(chat?.total) - roomCount(chat?.olderRemaining));
+      }
+
+      function reduceRoomOlder(chat, response) {
+        const rows = roomResponseRows(response);
+        const total = roomCount(response?.total, chat.total);
+        const offset = roomCount(response?.offset, roomOlderOffset(chat));
+        return {
+          ...chat,
+          messages: mergeRoomMessages(chat.messages, rows),
+          total: Math.max(chat.total, total),
+          olderRemaining: rows.length ? Math.max(0, total - offset - rows.length) : 0,
+          loadingOlder: false, olderError: ""
+        };
+      }
+
+      function roomIsNearBottom(scrollHeight, scrollTop, clientHeight, edge = 72) {
+        return Number(scrollHeight) - Number(scrollTop) - Number(clientHeight) <= edge;
+      }
+
+      // New scrollTop after the list changed. Content inserted above the
+      // anchor moves it down by the same amount the view must move.
+      function roomScrollAfterPatch({ stickToBottom, scrollTop, anchorBefore, anchorAfter, scrollHeight, clientHeight }) {
+        if (stickToBottom) return Math.max(0, Number(scrollHeight) - Number(clientHeight));
+        if (!Number.isFinite(anchorBefore) || !Number.isFinite(anchorAfter)) return Number(scrollTop) || 0;
+        return Math.max(0, (Number(scrollTop) || 0) + (anchorAfter - anchorBefore));
+      }
+
+      // Phones and tablets (touch, no hover): the on-screen keyboard's
+      // Return key can't be combined with Shift, so it inserts a new line
+      // and the Send button sends.
+      function touchKeyboardDevice() {
+        try {
+          return typeof window !== "undefined" && typeof window.matchMedia === "function" &&
+            window.matchMedia("(hover: none) and (pointer: coarse)").matches;
+        } catch (_) { return false; }
+      }
+
+      // Enter sends, Shift/Alt+Enter is a newline, and an IME composition is
+      // never interrupted. On a touch keyboard plain Enter is a newline;
+      // Ctrl/Cmd+Enter (a hardware keyboard) still sends.
+      function composerKeyAction(event, touch = touchKeyboardDevice()) {
+        if (!event || event.key !== "Enter") return null;
+        if (event.isComposing || event.keyCode === 229) return null;
+        if (event.shiftKey || event.altKey) return "newline";
+        if (touch && !(event.ctrlKey || event.metaKey)) return "newline";
+        return "send";
+      }
+
+      function escapeRoomHtml(value) {
+        return String(value ?? "").replace(/[&<>'"]/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[char]));
+      }
+
+      // Same tokenisation as the server's search: runs of letters/digits.
+      function roomSearchTerms(query) {
+        const terms = String(query || "").toLocaleLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) || [];
+        return [...new Set(terms)];
+      }
+
+      // Escape every segment first, then wrap matches: message text can never
+      // become markup.
+      function highlightRoomText(text, query) {
+        const raw = String(text ?? "");
+        const terms = roomSearchTerms(query).sort((left, right) => right.length - left.length);
+        if (!terms.length) return escapeRoomHtml(raw);
+        const pattern = new RegExp(terms.map(term =>
+          term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "giu");
+        let html = "";
+        let last = 0;
+        for (const match of raw.matchAll(pattern)) {
+          if (!match[0]) continue;
+          html += escapeRoomHtml(raw.slice(last, match.index)) +
+            `<mark>${escapeRoomHtml(match[0])}</mark>`;
+          last = match.index + match[0].length;
+        }
+        return html + escapeRoomHtml(raw.slice(last));
+      }
+
+      // Decorates @Name tokens in already-escaped HTML.
+      function decorateRoomMentions(html) {
+        return String(html).replace(/(^|[\s(\[{>])(@[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9])/g,
+          (_, lead, name) => `${lead}<span class="mention">${name}</span>`);
+      }
+
+      function roomSendBody(values, projectId) {
+        const text = String(values?.body ?? "").replace(/\s+$/, "");
+        if (!text.trim()) throw new Error("Write a message first.");
+        const body = { body: text, msg_type: String(values?.msg_type || "chat") };
+        const task = String(values?.task_id || "").trim();
+        if (task) body.task_id = task;
+        const mentions = String(values?.mentions || "").split(/[\s,]+/)
+          .map(item => item.trim()).filter(Boolean);
+        if (mentions.length) body.mentions = mentions;
+        if (values?.reply_to) body.reply_to = String(values.reply_to);
+        body.target_project = values?.target_project || projectId;
+        return body;
+      }
+
+      function roomActorHue(actorId) {
+        let hash = 0;
+        for (const char of String(actorId || "")) hash = (hash * 31 + char.codePointAt(0)) >>> 0;
+        return hash % 360;
+      }
+
+      function roomInitial(name) {
+        const clean = String(name || "").replace(/^[@\s]+/, "").trim();
+        return clean ? [...clean][0].toLocaleUpperCase() : "?";
+      }
+
+      // Consecutive messages from one sender within a few minutes collapse
+      // into one visual group (no repeated avatar/name).
+      function roomContinues(previous, message) {
+        if (!previous || !message || message.reply_to) return false;
+        if (String(previous.actor) !== String(message.actor) ||
+            String(previous.actor_type) !== String(message.actor_type)) return false;
+        const left = Date.parse(previous.at);
+        const right = Date.parse(message.at);
+        if (!Number.isFinite(left) || !Number.isFinite(right)) return false;
+        if (new Date(left).toDateString() !== new Date(right).toDateString()) return false;
+        return right - left >= 0 && right - left <= ROOM_GROUP_WINDOW_MS;
+      }
+      // TESTABLE_ROOM_CHAT_HELPERS:END
 
       // TESTABLE_SORT_HELPERS:BEGIN
       function timestampMs(row, fields) {
@@ -819,6 +1203,46 @@
       }
       // TESTABLE_INVITATION_URL_HELPERS:END
 
+      // A server bound beyond loopback prints a one-time-per-process setup
+      // link (…/app?setup_token=…). Keep the token in this tab's session
+      // storage only, erase it from the address bar, and present it as a
+      // header so first-run setup and account creation work from another
+      // device on the network.
+      // TESTABLE_SETUP_TOKEN_HELPERS:BEGIN
+      const SETUP_TOKEN_STORAGE_KEY = "attacca.admin.setupToken";
+
+      function consumeSetupTokenFromLocation() {
+        let token = "";
+        try {
+          const url = new URL(location.href);
+          const rawHash = String(url.hash || "").replace(/^#/, "");
+          const [view, ...parts] = rawHash.split("&");
+          const hashParams = new URLSearchParams(parts.join("&"));
+          const candidate = url.searchParams.get("setup_token") || hashParams.get("setup_token") || "";
+          if (validSetupToken(candidate)) token = candidate;
+          if (url.searchParams.has("setup_token") || hashParams.has("setup_token")) {
+            url.searchParams.delete("setup_token");
+            hashParams.delete("setup_token");
+            const query = url.searchParams.toString();
+            const remainder = hashParams.toString();
+            const hash = view || remainder ? `#${view}${remainder ? `&${remainder}` : ""}` : "";
+            history.replaceState(null, "", `${url.pathname}${query ? `?${query}` : ""}${hash}`);
+          }
+        } catch (_) { /* malformed or unavailable URL state is ignored */ }
+        try {
+          if (token) sessionStorage.setItem(SETUP_TOKEN_STORAGE_KEY, token);
+          else token = sessionStorage.getItem(SETUP_TOKEN_STORAGE_KEY) || "";
+        } catch (_) { /* storage may be unavailable; the in-memory token still works */ }
+        return validSetupToken(token) ? token : "";
+      }
+
+      function forgetSetupToken() {
+        try { sessionStorage.removeItem(SETUP_TOKEN_STORAGE_KEY); }
+        catch (_) { /* nothing stored */ }
+      }
+
+      // TESTABLE_SETUP_TOKEN_HELPERS:END
+
       const state = {
         view: viewFromLocationHash(),
         auth: null,
@@ -828,6 +1252,7 @@
         pendingClientAuthorization: null,
         pendingClientAuthorizationError: "",
         pendingInvitationToken: consumeInvitationTokenFromLocation(),
+        setupToken: consumeSetupTokenFromLocation(),
         invitationAcceptanceError: "",
         authMode: "sign-in",
         setupWizard: "",
@@ -850,6 +1275,20 @@
         taskPlan: newTaskPlanState(),
         roomConversation: "local",
         roomFilter: "",
+        roomSearchInput: "",
+        roomSearchTimer: null,
+        roomChat: newRoomChatState(),
+        roomDraft: "",
+        roomCompose: { open: false, msg_type: "chat", task_id: "", mentions: "", target_project: "", reply_to: "" },
+        roomSending: false,
+        roomSendStatus: "",
+        roomSendError: false,
+        roomPendingOpen: false,
+        roomRegions: {},
+        roomObserver: null,
+        roomPoller: null,
+        roomLiveSerial: 0,
+        roomLiveInFlight: 0,
         bulkDisposeBefore: "",
         activityFilter: "",
         ruleFilter: "",
@@ -1298,6 +1737,15 @@
       const API_TIMEOUT_MS = 15000;
 
       // TESTABLE_LOCAL_ACCESS_HELPERS:BEGIN
+      function validSetupToken(value) {
+        return /^[A-Za-z0-9_-]{16,128}$/.test(String(value || ""));
+      }
+
+      function setupTokenHeaders(token, headers = {}) {
+        if (validSetupToken(token)) headers["X-Attacca-Setup-Token"] = token;
+        return headers;
+      }
+
       function localConsoleAccess(auth = state.auth) {
         return auth?.access_mode === "local" && auth?.anonymous_access === true &&
           auth?.authentication_required !== true && auth?.setup_required !== true;
@@ -1345,11 +1793,55 @@
         }
         return body;
       }
+
+      // Account creation while login protection is off. The server decides
+      // whether this browser may create accounts (server computer, or the
+      // setup link it printed); the panel mirrors that answer.
+      function localAccountCreation(auth = state.auth) {
+        const raw = auth?.local_account_creation;
+        if (!raw || typeof raw !== "object") return null;
+        return {
+          allowed: raw.allowed === true,
+          accountsExist: raw.accounts_exist === true,
+          ownerUsername: typeof raw.owner_username === "string" && raw.owner_username ? raw.owner_username : ""
+        };
+      }
+
+      function localAccountRequest(values, auth = state.auth) {
+        const creation = localAccountCreation(auth);
+        if (!localConsoleAccess(auth) || !creation) throw new Error("Accounts can be created here only while login protection is off.");
+        if (!creation.allowed) throw new Error("Open the console on the server's computer, or use the setup link the server printed, to create an account.");
+        const username = String(values?.username || "").trim();
+        const password = String(values?.password || "");
+        if (!/^[a-z0-9][a-z0-9._-]{1,63}$/.test(username)) throw new Error("Use 2-64 lowercase letters, digits, dots, dashes or underscores for the account name.");
+        if (password.length < 8) throw new Error("Use a password of at least 8 characters.");
+        if (password !== String(values?.confirm_password || "")) throw new Error("Passwords do not match.");
+        return { username, password,
+          enable_login: !creation.accountsExist && (values?.enable_login === "on" || values?.enable_login === true) };
+      }
+
+      const ACCOUNT_KEYS_NOTE = "Creating an account never needs an API key. Only turning on login protection changes access: browsers then sign in, and each coding-client installation needs a client key, which its guided setup requests and you approve in the browser.";
+
+      function localAccountsCard(auth = state.auth) {
+        const creation = localAccountCreation(auth);
+        if (!localConsoleAccess(auth) || !creation) return "";
+        const esc = typeof h === "function" ? h : value => String(value ?? "");
+        const owner = creation.ownerUsername;
+        const ownerNote = creation.accountsExist
+          ? `<div class="notice section-gap"><span>i</span><div><strong>Owner account: @${esc(owner || "unknown")}</strong><br>To turn on login, sign in as the owner (forgot the password? run <code>python3 attacca.py auth reset-password ${esc(owner || "<owner>")}</code> on the server). New accounts created here are administrators; login stays off until the owner turns it on.</div></div>`
+          : "";
+        if (!creation.allowed) {
+          return `<section class="card" style="grid-column:1/-1" id="local-accounts"><div class="card-head"><h2>Accounts</h2><span class="badge">server computer only</span></div><div class="card-body"><p class="muted">For safety, accounts can only be created from the server's own computer or with the setup link the server printed when it started.</p><ol class="stack small"><li>On the server computer, open <code>http://127.0.0.1:${esc(typeof location !== "undefined" ? (location.port || "4173") : "4173")}/app#settings</code>, or</li><li>open the <strong>set up from another device</strong> link from the server's startup output (it looks like <code>…/app?setup_token=…</code>), or</li><li>use an SSH loopback tunnel to the server.</li></ol>${ownerNote}<p class="help section-gap">${esc(ACCOUNT_KEYS_NOTE)}</p></div></section>`;
+        }
+        const recommend = auth?.network_exposed === true;
+        return `<section class="card" style="grid-column:1/-1" id="local-accounts"><div class="card-head"><div><h2>Accounts</h2><span class="faint small">${creation.accountsExist ? "add another administrator account" : "create the owner account"}</span></div><span class="badge ${creation.accountsExist ? "accepted" : "pending"}">${creation.accountsExist ? "owner exists" : "no accounts yet"}</span></div><div class="card-body"><form data-form="create-local-account" autocomplete="off"><div class="form-grid"><div class="field"><label for="local-account-username">Account name</label><input id="local-account-username" name="username" autocomplete="username" minlength="2" maxlength="64" pattern="[a-z0-9][a-z0-9._\\-]+" required autocapitalize="none" spellcheck="false"><span class="help">Lowercase letters, digits, dots, dashes. Used for sign-in and audit attribution.</span></div><div class="field"><label for="local-account-password">Password</label><input id="local-account-password" name="password" type="password" autocomplete="new-password" minlength="8" required><span class="help">At least 8 characters.</span></div><div class="field"><label for="local-account-confirm">Confirm password</label><input id="local-account-confirm" name="confirm_password" type="password" autocomplete="new-password" minlength="8" required></div>${creation.accountsExist ? "" : `<div class="field"><label class="cluster" for="local-account-enable-login" style="font-weight:600;color:var(--ink)"><input id="local-account-enable-login" name="enable_login" type="checkbox" ${recommend ? "checked" : ""}> Turn on login protection now</label><span class="help">${recommend ? "Recommended: this server is reachable from the network." : "Optional on a private computer. You can turn it on later from this page."} Everyone, including you, then signs in with an account.</span></div>`}</div><div class="form-actions"><button class="button primary" type="submit">${creation.accountsExist ? "Create administrator account" : "Create account"}</button></div></form>${ownerNote}<p class="help section-gap">${esc(ACCOUNT_KEYS_NOTE)}</p></div></section>`;
+      }
       // TESTABLE_LOCAL_ACCESS_HELPERS:END
 
       async function api(path, options = {}) {
         const headers = { "Accept": "application/json", "X-Attacca-Actor": state.prefs.actor, "X-Attacca-Actor-Type": state.prefs.actorType };
         if (state.prefs.owner) headers["X-Attacca-Owner"] = state.prefs.owner;
+        setupTokenHeaders(state.setupToken, headers);
         if (options.body !== undefined) headers["Content-Type"] = "application/json";
         const method = (options.method || "GET").toUpperCase();
         if (!["GET", "HEAD", "OPTIONS"].includes(method) && state.auth?.csrf_token) {
@@ -1479,6 +1971,7 @@
         if (state.authRecovery) return state.authRecovery;
         state.authRecovery = (async () => {
           clearInterval(state.poller);
+          clearInterval(state.roomPoller);
           state.projects = [];
           state.workspaceAgents = {};
           state.workspaceAgentErrors = {};
@@ -1492,7 +1985,7 @@
           state.authTokens = [];
           try {
             const response = await fetch("/v1/auth/status", {
-              method: "GET", headers: { "Accept": "application/json" },
+              method: "GET", headers: setupTokenHeaders(state.setupToken, { "Accept": "application/json" }),
               credentials: "same-origin"
             });
             state.auth = response.ok ? await response.json() : {
@@ -1609,14 +2102,15 @@
           (max, item) => Math.max(max, Number(item.seq) || 0), 0);
         const before = Number(state.bulkDisposeBefore || highest) || highest;
         const matched = bulkDisposeMatchCount(before);
-        return `<section class="card section-gap" id="pending-dispositions"><div class="card-head"><div><h2>Pending assignments</h2><span class="faint small">${h(total)} addressed message${total === 1 ? "" : "s"} still need an explicit outcome from ${h(attributionText(state.prefs.actor, state.prefs.actorType, state.prefs.owner))}</span></div>${inbox.disposition_baseline_seq ? `<span class="badge">reconciled through #${h(inbox.disposition_baseline_seq)}</span>` : ""}</div><div class="card-body">
-          <div class="stack">${pending.slice(0, 20).map(item => `<div class="plan-review-row"><div class="cluster"><span>#${h(item.seq)}</span><strong>${h(actorDisplay(item.actor))}</strong>${statusBadge(item.msg_type)}${dispositionChip(item)}<span class="faint small">${h(fmtTime(item.at))}</span></div><div class="prose small section-gap">${h(String(item.body || "").slice(0, 220))}</div></div>`).join("")}</div>
+        return `<details class="chat-pending" id="pending-dispositions" title="Pending assignments" ${state.roomPendingOpen ? "open" : ""}><summary><span class="chat-pending-dot" aria-hidden="true"></span><span>${h(total)} need${total === 1 ? "s" : ""} your response</span><span class="faint small">addressed to ${h(attributionText(state.prefs.actor, state.prefs.actorType, state.prefs.owner))}</span>${inbox.disposition_baseline_seq ? `<span class="badge">reconciled through #${h(inbox.disposition_baseline_seq)}</span>` : ""}</summary><div class="chat-pending-body">
+          <p class="help" style="margin:0 0 10px">Pending assignments: addressed messages that still need an explicit outcome.</p>
+          <div class="stack">${pending.slice(0, 20).map(item => `<div class="plan-review-row"><div class="cluster"><button class="button quiet small" type="button" data-action="room-jump" data-seq="${h(item.seq)}" title="Show in the conversation">#${h(item.seq)}</button><strong>${h(actorDisplay(item.actor))}</strong>${statusBadge(item.msg_type)}${dispositionChip(item)}<span class="faint small">${h(fmtTime(item.at))}</span></div><div class="prose small section-gap">${h(String(item.body || "").slice(0, 220))}</div></div>`).join("")}</div>
           <form data-form="bulk-dispose" class="section-gap">
             <div class="form-grid"><div class="field"><label for="bulk-dispose-before">Resolve all before #N</label><input id="bulk-dispose-before" name="before_seq" type="number" min="1" value="${h(before)}"><span class="help">Every pending message at or below this event number is resolved, and your reconciliation baseline moves to it.</span></div><div class="field"><label for="bulk-dispose-disposition">Outcome</label><select id="bulk-dispose-disposition" name="disposition">${["acknowledged", "not_actionable", "deferred"].map(option => `<option value="${option}">${dispositionLabel(option)}</option>`).join("")}</select><span class="help">claimed and completed stay per-message because both must name a task.</span></div></div>
             <div class="field section-gap"><label for="bulk-dispose-note">Note</label><textarea id="bulk-dispose-note" name="note" required placeholder="Why is this batch being resolved?"></textarea><span class="help">A note is mandatory: the ledger records one bulk event naming every message closed.</span></div>
             <div class="form-actions"><span class="faint small" id="bulk-dispose-preview">${h(matched)} of ${h(pending.length)} pending messages match #${h(before)}</span><button class="button primary" id="bulk-dispose-submit" type="submit">Resolve all before #${h(before)}…</button></div>
           </form>
-        </div></section>`;
+        </div></details>`;
       }
       function inboxUnreadTotal(inbox = {}) {
         if (Number.isFinite(Number(inbox.unread_total))) return Number(inbox.unread_total);
@@ -1628,6 +2122,14 @@
 
       function updateChrome() {
         $$("[data-view]").forEach(button => button.classList.toggle("active", button.dataset.view === state.view && button.closest("#nav")));
+        const activeNav = $("#nav button.active");
+        if (activeNav && typeof window.matchMedia === "function" && window.matchMedia("(max-width: 780px)").matches) {
+          const nav = $("#nav");
+          const left = activeNav.offsetLeft - nav.offsetLeft;
+          if (left < nav.scrollLeft || left + activeNav.offsetWidth > nav.scrollLeft + nav.clientWidth) {
+            nav.scrollLeft = Math.max(0, left - 12);
+          }
+        }
         const select = $("#project-select");
         select.innerHTML = state.projects.length
           ? state.projects.map(project => `<option value="${h(project.project_id)}" ${project.project_id === state.projectId ? "selected" : ""}>${h(project.name || project.project_id)} · ${h(project.project_id)}</option>`).join("")
@@ -1673,17 +2175,20 @@
 
       function renderServerSetup() {
         clearInterval(state.poller);
+        clearInterval(state.roomPoller);
         const auth = state.auth || {};
         const upgrading = !auth.setup_required;
         const mode = upgrading ? "protected" : setupChoice();
         if (auth.setup_allowed !== true) {
-          content.innerHTML = pageHead("Setup · local confirmation required", "Finish setup on the server's computer", "Initial access settings can only be changed through a local connection.") +
-            `<div class="notice"><span>!</span><div>Open the console using the server's loopback address, or use an SSH loopback tunnel. Reload after setup is complete. ${auth.network_exposed ? "This server is reachable beyond localhost: login protection is strongly recommended." : ""}</div></div>`;
+          const port = (typeof location !== "undefined" && String(location.port || "").replace(/\D/g, "")) || "4173";
+          const tokenRejected = Boolean(state.setupToken);
+          content.innerHTML = pageHead("Setup · confirmation required", "Finish setup from the server or its setup link", "For safety, first-run access settings can only be chosen from the server's own computer, or from another device that opens the setup link the server printed.") +
+            `${tokenRejected ? `<div class="notice error"><span>!</span><div><strong>This setup link was not accepted.</strong><br>The server may have restarted, which creates a new link. Use the newest link from its startup output.</div></div>` : ""}<section class="card${tokenRejected ? " section-gap" : ""}"><div class="card-head"><h2>Choose one of these</h2>${auth.network_exposed ? `<span class="badge pending">reachable on the network</span>` : ""}</div><div class="card-body"><ol class="stack"><li><strong>On the server computer</strong>, open <code>http://127.0.0.1:${port}/app</code> and finish setup there.</li><li><strong>From this device</strong>, open the <em>set up from another device</em> link the server printed when it started. It looks like <code>http://&lt;server-address&gt;:${port}/app?setup_token=…</code>; the same token is saved next to the server database in a file named <code>setup-token</code>.</li><li><strong>Over SSH</strong>, use an SSH loopback tunnel: <code>ssh -L ${port}:127.0.0.1:${port} you@server</code>, then open <code>http://127.0.0.1:${port}/app</code> here.</li></ol><p class="help section-gap">Reload this page after setup is complete. ${auth.network_exposed ? "This server is reachable beyond localhost: login protection is strongly recommended." : ""}</p></div></section>`;
           content.setAttribute("aria-busy", "false");
           return;
         }
         content.innerHTML = pageHead("Setup · access protection", upgrading ? "Add login protection" : "Welcome to Attacca", "Choose how people and coding agents access this server. Your AI identities stay separate from browser login.") +
-          `<section class="card"><div class="card-head"><h2>${upgrading ? "Protect this server" : "1. Choose access settings"}</h2><span class="badge pending">${upgrading ? "explicit change" : "first run"}</span></div><div class="card-body">${auth.network_exposed || auth.login_recommended ? `<div class="notice error"><span>!</span><div><strong>Login protection is strongly recommended.</strong><br>${auth.network_exposed ? "This server is listening beyond localhost. Without login, anyone who can reach it can read and change project data. Use a trusted network and HTTPS when allowing remote access." : "Login protection was requested when this server started. Create an administrator to keep that protection enabled."}</div></div>` : `<div class="notice"><span>i</span><div>This server is bound to localhost. No-login mode is convenient for a private computer; login protection is available if you prefer it.</div></div>`}<form data-form="server-setup" class="section-gap"><div class="field"><label for="setup-mode">Access mode</label><select id="setup-mode" name="mode" ${upgrading ? 'aria-readonly="true"' : ""}>${upgrading ? "" : `<option value="local" ${mode === "local" ? "selected" : ""}>No login — private local use</option>`}<option value="protected" ${mode === "protected" ? "selected" : ""}>Require login${auth.login_recommended || auth.network_exposed ? " — recommended" : ""}</option></select><span class="help">This choice is stored on the server. Existing workspaces, agent names, and roles are preserved.</span></div>${mode === "protected" ? `<div class="form-grid section-gap"><div class="field"><label for="setup-username">Administrator account name</label><input id="setup-username" name="username" autocomplete="username" minlength="2" maxlength="64" pattern="[a-z0-9][a-z0-9._-]+" required></div><div class="field"><label for="setup-password">Password</label><input id="setup-password" name="password" type="password" autocomplete="new-password" minlength="8" required></div><div class="field"><label for="setup-password-confirm">Confirm password</label><input id="setup-password-confirm" name="confirm_password" type="password" autocomplete="new-password" minlength="8" required></div></div><p class="help">Creating this administrator also enables login protection. Client installations will need your browser approval.</p>` : `<p class="muted">No account is required. Human actions use a clearly labeled local operator; registered AI actors and role checks remain separate.</p>${auth.network_exposed ? `<label class="section-gap"><input type="checkbox" name="acknowledge_network_risk" required> I understand that anyone who can reach this server can read and change its data without signing in.</label>` : ""}`}<div class="form-actions">${upgrading ? `<button class="button quiet" type="button" data-action="cancel-server-setup">Cancel</button>` : ""}<button class="button primary" type="submit">${mode === "protected" ? "Create administrator and protect server" : "Use without login"}</button></div></form></div></section>`;
+          `<section class="card"><div class="card-head"><h2>${upgrading ? "Protect this server" : "1. Choose access settings"}</h2><span class="badge pending">${upgrading ? "explicit change" : "first run"}</span></div><div class="card-body">${auth.network_exposed || auth.login_recommended ? `<div class="notice error"><span>!</span><div><strong>Login protection is strongly recommended.</strong><br>${auth.network_exposed ? "This server is listening beyond localhost. Without login, anyone who can reach it can read and change project data. Use a trusted network and HTTPS when allowing remote access." : "Login protection was requested when this server started. Create an administrator to keep that protection enabled."}</div></div>` : `<div class="notice"><span>i</span><div>This server is bound to localhost. No-login mode is convenient for a private computer; login protection is available if you prefer it.</div></div>`}<form data-form="server-setup" class="section-gap"><div class="field"><label for="setup-mode">Access mode</label><select id="setup-mode" name="mode" ${upgrading ? 'aria-readonly="true"' : ""}>${upgrading ? "" : `<option value="local" ${mode === "local" ? "selected" : ""}>No login — private local use</option>`}<option value="protected" ${mode === "protected" ? "selected" : ""}>Require login${auth.login_recommended || auth.network_exposed ? " — recommended" : ""}</option></select><span class="help">This choice is stored on the server. Existing workspaces, agent names, and roles are preserved.</span></div>${mode === "protected" ? `<div class="form-grid section-gap"><div class="field"><label for="setup-username">Administrator account name</label><input id="setup-username" name="username" autocomplete="username" minlength="2" maxlength="64" pattern="[a-z0-9][a-z0-9._\\-]+" required></div><div class="field"><label for="setup-password">Password</label><input id="setup-password" name="password" type="password" autocomplete="new-password" minlength="8" required></div><div class="field"><label for="setup-password-confirm">Confirm password</label><input id="setup-password-confirm" name="confirm_password" type="password" autocomplete="new-password" minlength="8" required></div></div><p class="help">Creating this administrator also enables login protection. Client installations will need your browser approval.</p>` : `<p class="muted">No account is required. Human actions use a clearly labeled local operator; registered AI actors and role checks remain separate.</p>${auth.network_exposed ? `<label class="section-gap"><input type="checkbox" name="acknowledge_network_risk" required> I understand that anyone who can reach this server can read and change its data without signing in.</label>` : ""}`}<div class="form-actions">${upgrading ? `<button class="button quiet" type="button" data-action="cancel-server-setup">Cancel</button>` : ""}<button class="button primary" type="submit">${mode === "protected" ? "Create administrator and protect server" : "Use without login"}</button></div></form></div></section>`;
         content.setAttribute("aria-busy", "false");
       }
 
@@ -1716,11 +2221,11 @@
           ? "Login protection is off. Sign in as the existing server owner to enable protection or manage account credentials; using the console does not require sign-in."
           : "Use your Attacca account to open the hosted control room.";
         const form = acceptingInvitation
-          ? `<form data-form="accept-human-invitation"><div class="form-grid"><div class="field"><label for="invite-accept-username">Account name</label><input id="invite-accept-username" name="username" autocomplete="username" minlength="2" maxlength="64" pattern="[a-z0-9][a-z0-9._-]+" required autofocus><span class="help">This immutable name is used for login and audit attribution.</span></div><div class="field"><label for="invite-accept-password">Create password</label><input id="invite-accept-password" name="password" type="password" autocomplete="new-password" minlength="8" required><span class="help">The invitation token remains only in this page's memory and is submitted once over the same-origin API.</span></div></div><div class="form-actions"><button class="button quiet" type="button" data-action="dismiss-invitation-acceptance">Cancel</button><button class="button primary" type="submit">Accept invitation and sign in</button></div></form>`
+          ? `<form data-form="accept-human-invitation"><div class="form-grid"><div class="field"><label for="invite-accept-username">Account name</label><input id="invite-accept-username" name="username" autocomplete="username" minlength="2" maxlength="64" pattern="[a-z0-9][a-z0-9._\\-]+" required autofocus><span class="help">This immutable name is used for login and audit attribution.</span></div><div class="field"><label for="invite-accept-password">Create password</label><input id="invite-accept-password" name="password" type="password" autocomplete="new-password" minlength="8" required><span class="help">The invitation token remains only in this page's memory and is submitted once over the same-origin API.</span></div></div><div class="form-actions"><button class="button quiet" type="button" data-action="dismiss-invitation-acceptance">Cancel</button><button class="button primary" type="submit">Accept invitation and sign in</button></div></form>`
           : bootstrapRequired
-          ? `<form data-form="auth-bootstrap"><div class="form-grid"><div class="field"><label for="auth-username">Account name</label><input id="auth-username" name="username" autocomplete="username" minlength="2" maxlength="64" pattern="[a-z0-9][a-z0-9._-]+" required><span class="help">This immutable name is used for login and audit attribution.</span></div><div class="field"><label for="auth-password">Password</label><input id="auth-password" name="password" type="password" autocomplete="new-password" minlength="8" required><span class="help">At least 8 characters. Attacca stores a salted password hash, never this plaintext value.</span></div></div><div class="form-actions"><button class="button primary" type="submit">Create administrator and sign in</button></div></form>`
+          ? `<form data-form="auth-bootstrap"><div class="form-grid"><div class="field"><label for="auth-username">Account name</label><input id="auth-username" name="username" autocomplete="username" minlength="2" maxlength="64" pattern="[a-z0-9][a-z0-9._\\-]+" required><span class="help">This immutable name is used for login and audit attribution.</span></div><div class="field"><label for="auth-password">Password</label><input id="auth-password" name="password" type="password" autocomplete="new-password" minlength="8" required><span class="help">At least 8 characters. Attacca stores a salted password hash, never this plaintext value.</span></div></div><div class="form-actions"><button class="button primary" type="submit">Create administrator and sign in</button></div></form>`
           : creatingAccount
-          ? `<form data-form="auth-register"><div class="form-grid"><div class="field"><label for="auth-username">Account name</label><input id="auth-username" name="username" autocomplete="username" minlength="2" maxlength="64" pattern="[a-z0-9][a-z0-9._-]+" required autofocus><span class="help">This immutable name is used for login and audit attribution.</span></div><div class="field"><label for="auth-password">Password</label><input id="auth-password" name="password" type="password" autocomplete="new-password" minlength="8" required><span class="help">At least 8 characters. Attacca stores a salted password hash, never this plaintext value.</span></div><div class="field"><label for="auth-password-confirm">Confirm password</label><input id="auth-password-confirm" name="confirm_password" type="password" autocomplete="new-password" minlength="8" required></div></div><div class="form-actions"><button class="button quiet" type="button" data-action="dismiss-account-registration">Back to sign in</button><button class="button primary" type="submit">Create account and sign in</button></div></form>`
+          ? `<form data-form="auth-register"><div class="form-grid"><div class="field"><label for="auth-username">Account name</label><input id="auth-username" name="username" autocomplete="username" minlength="2" maxlength="64" pattern="[a-z0-9][a-z0-9._\\-]+" required autofocus><span class="help">This immutable name is used for login and audit attribution.</span></div><div class="field"><label for="auth-password">Password</label><input id="auth-password" name="password" type="password" autocomplete="new-password" minlength="8" required><span class="help">At least 8 characters. Attacca stores a salted password hash, never this plaintext value.</span></div><div class="field"><label for="auth-password-confirm">Confirm password</label><input id="auth-password-confirm" name="confirm_password" type="password" autocomplete="new-password" minlength="8" required></div></div><div class="form-actions"><button class="button quiet" type="button" data-action="dismiss-account-registration">Back to sign in</button><button class="button primary" type="submit">Create account and sign in</button></div></form>`
           : `<form data-form="auth-login"><div class="form-grid"><div class="field"><label for="auth-username">Username</label><input id="auth-username" name="username" autocomplete="username" required autofocus></div><div class="field"><label for="auth-password">Password</label><input id="auth-password" name="password" type="password" autocomplete="current-password" required></div></div><div class="form-actions">${registrationOpen ? `<button class="button quiet" type="button" data-action="show-account-registration">Create account</button>` : ""}<button class="button primary" type="submit">Sign in</button></div></form>`;
         const context = acceptingInvitation
           ? "Acceptance creates and signs in as a separate human account. It never reuses the inviter's identity or credential, and a consumed, expired, or revoked invitation cannot be replayed."
@@ -1731,6 +2236,14 @@
             : "Sign-in identifies the human operator. AI actor identities remain separate and are never replaced by this account.";
         content.innerHTML = `${pageHead("Hosted access", title, description)}<div class="grid two"><section class="card" style="grid-column:1/-1;max-width:760px"><div class="card-head"><h2>${h(title)}</h2><span class="badge ${bootstrapRequired || acceptingInvitation || creatingAccount ? "pending" : "accepted"}">${acceptingInvitation ? "one-time invitation" : bootstrapRequired ? "first run" : creatingAccount ? "new account" : optional ? "optional" : "account sign-in"}</span></div><div class="card-body">${state.invitationAcceptanceError ? `<div class="notice error"><span>!</span><div><strong>Invitation could not be accepted.</strong><br>${h(state.invitationAcceptanceError)}</div></div>` : ""}${form}${optional ? `<div class="form-actions"><button class="button quiet" type="button" data-action="dismiss-optional-sign-in">Continue without signing in</button></div>` : ""}<div class="notice section-gap"><span>i</span><div>${context}</div></div></div></section></div>`;
         content.setAttribute("aria-busy", "false");
+      }
+
+      // The setup token only matters while the server is in first-run or
+      // login-free local mode; drop it as soon as its job is done so the tab
+      // stops sending it.
+      function dropSetupToken() {
+        state.setupToken = "";
+        forgetSetupToken();
       }
 
       async function bootstrap() {
@@ -1749,6 +2262,7 @@
           return;
         }
         state.loading = false;
+        if (state.setupToken && !["pending", "local"].includes(state.auth.access_mode)) dropSetupToken();
         if (state.auth.setup_required === true || state.setupWizard === "security") {
           updateChrome();
           renderServerSetup();
@@ -2167,10 +2681,7 @@
             bridgeOptions: pathFor("/bridges?options=1"),
             tasks: pathFor(`/tasks${listQuery("tasks", { q: state.taskSearch, status: state.taskFilter, detail: "full" })}`),
             inbox: pathFor(`/inbox?mark_read=0&limit=${PANEL_PAGE_SIZE}&detail=full`),
-            room: pathFor(`/room/history${feedQuery("room", {
-              conversation: state.roomConversation, q: state.roomFilter,
-              detail: "full"
-            })}`),
+            room: roomHistoryPath(),
             decisions: pathFor(`/decisions${listQuery("decisions", {
               q: state.decisionSearch, status: state.decisionFilter
             })}`),
@@ -2279,12 +2790,23 @@
         }
       }
 
+      const ROOM_LIVE_REFRESH_MS = 4000;
+
       function startPoller() {
         clearInterval(state.poller);
+        clearInterval(state.roomPoller);
         if (!state.prefs.autoRefresh) return;
+        state.roomPoller = setInterval(() => {
+          if (state.view !== "room" || !state.projectId || document.hidden) return;
+          refreshRoomLive();
+        }, ROOM_LIVE_REFRESH_MS);
         const delay = Math.max(5, Math.min(300, Number(state.prefs.refreshSeconds) || 15)) * 1000;
+        let roomViewSkips = 0;
         state.poller = setInterval(() => {
           if (!state.projectId || document.hidden || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "")) return;
+          // The open room already has its own live refresh; the full panel
+          // reload (every card's data) runs at a quarter of the rate there.
+          if (state.view === "room" && (roomViewSkips = (roomViewSkips + 1) % 4) !== 0) return;
           loadProjectData({ quiet: true });
         }, delay);
       }
@@ -2342,6 +2864,12 @@
           settings: renderAuthenticatedSettings
         }[state.view];
         try {
+          if (state.view === "room") {
+            const replaced = renderRoomView({ force });
+            updateChrome();
+            return replaced;
+          }
+          if (state.roomObserver) { state.roomObserver.disconnect(); state.roomObserver = null; }
           const html = renderer();
           const key = `${state.projectId || "none"}:${state.view}`;
           if (!shouldReplaceRender(state.renderedKey, state.renderedHtml, key, html, force)) {
@@ -2472,7 +3000,7 @@
             <aside class="card"><div class="card-head"><h2>Create workspace</h2></div><div class="card-body">
               <form data-form="create-workspace">
                 <div class="field"><label for="workspace-name">Name</label><input id="workspace-name" name="name" required placeholder="Acme storefront"><span class="help">The human-readable project name.</span></div>
-                <div class="field section-gap"><label for="workspace-id">Workspace ID <span class="faint">optional</span></label><input id="workspace-id" name="project_id" placeholder="acme-storefront" pattern="[A-Za-z0-9._-]+"><span class="help">Leave blank to generate it from the name.</span></div>
+                <div class="field section-gap"><label for="workspace-id">Workspace ID <span class="faint">optional</span></label><input id="workspace-id" name="project_id" placeholder="acme-storefront" pattern="[A-Za-z0-9._\\-]+"><span class="help">Leave blank to generate it from the name.</span></div>
                 <div class="field section-gap"><label for="workspace-fingerprint">Git fingerprint <span class="faint">optional</span></label><input id="workspace-fingerprint" name="repository_fingerprint" placeholder="sha256:…"><span class="help">Use the canonical remote fingerprint when connecting clones.</span></div>
                 <div class="form-actions"><button class="button primary" type="submit">Create workspace</button></div>
               </form>
@@ -2596,7 +3124,7 @@
         </section>`;
       }
 
-      function renderRoom() {
+      function roomViewModel() {
         const roomResponse = state.data.room || {};
         const inbox = state.data.inbox || {};
         const unreadTotal = inboxUnreadTotal(inbox);
@@ -2622,35 +3150,707 @@
         const scopeMismatch = hasRoomResponse &&
           String(echoedConversation ?? "") !== requestedConversation;
         const roomScope = `${state.projectId}:${requestedConversation}:${state.roomFilter}`;
-        const roomPage = prepareServerFeed("room", roomResponse, "messages", roomScope);
-        const pagedMessages = conversationDenied || scopeMismatch ? [] : [...roomPage.rows].sort(
-          (left, right) => (Number(left.seq) || 0) - (Number(right.seq) || 0));
-        const messages = pagedMessages;
+        if (hasRoomResponse && !conversationDenied && !scopeMismatch) {
+          state.roomChat = reduceRoomLatest(state.roomChat, roomResponse, roomScope);
+        }
+        const chat = state.roomChat.loaded && state.roomChat.scopeKey === roomScope ? state.roomChat : null;
         const conversationTitle = localConversation
           ? `Local workspace room · ${sourceName}`
           : `${sourceName} ↔ ${projectName(activeBridge.with)}`;
-        return pageHead("Human + AI channel", `${sourceName} room`, "Choose the source workspace, then open its Local room or one named inter-project conversation. These feeds never mix. Every participation-visible non-self message appears here; mentions and replies only assign attention.", `<button class="button" data-view="network">Manage AI Network</button>`) +
-          (state.errors.room || state.errors.inbox || state.errors.bridgeOptions || scopeMismatch
-            ? errorNotice([state.errors.room, state.errors.inbox,
-              state.errors.bridgeOptions,
-              scopeMismatch ? "The room response did not match the requested conversation; no messages were rendered." : ""
-            ].filter(Boolean).join(" · ")) : "") +
-          `<section class="card"><div class="card-body"><div class="form-grid"><div class="field"><label for="room-workspace">Source workspace</label><select id="room-workspace">${state.projects.map(item => `<option value="${h(item.project_id)}" ${item.project_id === state.projectId ? "selected" : ""}>${h(projectName(item.project_id))} · ${h(item.project_id)}</option>`).join("")}</select><span class="help">Every conversation below is read from this workspace's retained room events.</span></div><div class="field"><label for="room-conversation">Conversation</label><select id="room-conversation"><optgroup label="Local"><option value="local" ${localConversation ? "selected" : ""}>Local workspace room · ${h(sourceName)}</option></optgroup>${bridges.length ? `<optgroup label="Inter-project">${bridges.map(bridge => `<option value="${h(bridge.with)}" ${requestedConversation === bridge.with ? "selected" : ""}>${h(sourceName)} ↔ ${h(projectName(bridge.with))} · ${h(bridge.relation)}${bridge.can_participate === false ? " · access denied" : ""}</option>`).join("")}</optgroup>` : ""}${conversationMetadataUnavailable ? `<optgroup label="Unavailable"><option value="${h(requestedConversation)}" selected disabled>${h(sourceName)} ↔ ${h(projectName(requestedConversation))} · metadata unavailable</option></optgroup>` : ""}</select><span class="help">The server filters this exact conversation before applying the 60-message page.</span></div><div class="field wide"><label for="room-search">Search this full conversation</label><input id="room-search" type="search" value="${h(state.roomFilter)}" placeholder="Search message body, actor, type, or task…"><span class="help">Search runs over the authorized conversation history, not only this page.</span></div></div>${activeBridge && !conversationMetadataUnavailable ? `<div class="form-actions"><button class="button quiet small" type="button" data-action="swap-room-workspace" data-project="${h(activeBridge.with)}" data-conversation="${h(state.projectId)}">View this pair from ${h(projectName(activeBridge.with))}</button></div>` : ""}<div class="notice ${conversationDenied || conversationMetadataUnavailable ? "error" : ""} section-gap"><span>${localConversation ? "L" : conversationDenied || conversationMetadataUnavailable ? "!" : "↔"}</span><div><strong>${h(conversationTitle)}</strong><br>${localConversation ? "Local workspace messages only; incoming and outgoing bridge traffic is excluded." : conversationDenied ? `${h(attributionText(state.prefs.actor, state.prefs.actorType, state.prefs.owner))} is denied by ${h(sourceName)}'s ${h(bridgeParticipationLabel(activeBridge.participation))} participation policy. The ${h(activeBridge.relation)} relationship still exists; a human or registered Director can change access in AI Network without deleting it.` : conversationMetadataUnavailable ? "The exact requested inter-project scope is preserved, but bridge metadata could not be loaded. Sending stays disabled until it is verified." : `Inter-project messages retained in ${h(sourceName)} only; unrelated origins and local-only messages are excluded.`}</div></div></div></section>` +
-          renderPendingDispositions(inbox) +
-          `<div class="grid main-side section-gap">
-            <section class="card" id="room-conversation-feed"><div class="card-head"><div><h2>${h(conversationTitle)}</h2><span class="faint small">${conversationDenied ? `Messages are hidden by ${h(sourceName)}'s participation policy` : `${h(roomPage.total)} authorized conversation messages`}</span></div>${unreadTotal ? `<button class="button quiet small" type="button" data-action="mark-inbox-read">Mark group room read · ${h(Number(unreadTotal).toLocaleString())} unread</button>` : `<span class="badge fresh">caught up</span>`}<span class="badge ${conversationDenied ? "error" : localConversation ? "fresh" : "accepted"}">${conversationDenied ? "Access denied" : localConversation ? "Local" : "Inter-project"}</span></div><div class="card-body">
-              ${conversationDenied ? empty("Conversation access denied", `${attributionText(state.prefs.actor, state.prefs.actorType, state.prefs.owner)} cannot read or send in this inter-project conversation. The relationship remains connected; change its participation policy in AI Network.`) : scopeMismatch ? empty("Conversation response rejected", "Refresh after the server can prove the exact requested conversation scope.") : `${roomPage.total || roomPage.offset ? feedToolbar("room", roomPage, `${pagedMessages.length} messages returned by full-history query`) : ""}${pagedMessages.length ? `<div class="room-feed" id="room-feed" role="log" aria-label="${h(conversationTitle)} message history" aria-live="off" tabindex="0" data-feed-scope="${h(roomScope)}">${pagedMessages.map(message => `<article class="message" data-feed-key="${h(message.seq)}"><div class="message-head"><span class="message-actor" title="Ledger actor: ${h(message.ledger_actor || message.actor)}">${h(attributionText(message.actor, message.actor_type, message.owner, message.attribution))}</span>${statusBadge(message.msg_type)}${message.broadcast_to_everyone ? `<span class="chip">to everyone</span>` : message.addressed_to_you ? `<span class="chip">your attention</span>` : message.group_context ? `<span class="chip">group context</span>` : ""}${dispositionChip(message)}${message.origin_project ? `<span class="chip">from ${h(projectName(message.origin_project))}</span>` : (message.mirrored_to || []).length ? `<span class="chip">to ${h(message.mirrored_to.map(projectName).join(", "))}</span>` : `<span class="chip">local · ${h(sourceName)}</span>`}${message.authority ? `<span class="badge">${h(message.authority)}</span>` : ""}</div><div class="message-body">${h(message.body)}</div><div class="message-foot"><span>#${h(message.seq)}</span><span>${h(fmtTime(message.at))}</span>${message.task_id ? `<span>${h(message.task_id)}</span>` : ""}${message.mentions?.length ? `<span>expected responder: ${h(message.mentions.map(actorDisplay).join(", "))}</span>` : ""}${message.reply_to ? `<span>reply ${h(String(message.reply_to).slice(0, 16))}</span>` : ""}</div></article>`).join("")}</div>` : empty(state.roomFilter ? "No matching conversation messages" : roomPage.offset ? "No messages at this offset" : localConversation ? "No local workspace messages" : "No retained messages for this workspace pair", state.roomFilter ? "Change or clear the full-history search." : roomPage.offset ? "Use Newer to return to an available page." : localConversation ? "Send the first local-only message." : "Send the first message across this workspace bridge.")}`}
-            </div></section>
-            <aside class="card"><div class="card-head"><h2>Send message</h2></div><div class="card-body">
-              ${conversationDenied || conversationMetadataUnavailable ? `<div class="notice error"><span>!</span><div><strong>Sending is disabled for this conversation.</strong><br>${conversationMetadataUnavailable ? "Bridge metadata must load successfully before the panel can prove the destination." : "Participation is an access policy, not a relationship state. Ask a human or registered Director to update access in AI Network; do not delete the bridge just to grant access."}</div></div>` : `<form data-form="send-room">
-                <div class="field"><label for="room-body">Message</label><textarea id="room-body" name="body" required placeholder="Tell the project what matters…"></textarea></div>
-                <div class="field section-gap"><label for="room-destination">Destination</label><select id="room-destination" name="target_project"><optgroup label="Local"><option value="${h(state.projectId)}" ${localConversation ? "selected" : ""}>Local workspace room · ${h(sourceName)}</option></optgroup>${bridges.length ? `<optgroup label="Inter-project">${bridges.map(bridge => `<option value="${h(bridge.with)}" ${state.roomConversation === bridge.with ? "selected" : ""} ${bridge.can_participate === false ? "disabled" : ""}>${h(sourceName)} ↔ ${h(projectName(bridge.with))} · ${h(bridge.relation)}${bridge.can_participate === false ? " · access denied" : ""}</option>`).join("")}</optgroup>` : ""}</select><span class="help">A bridge destination is retained on both workspace rooms; Local stays only in ${h(sourceName)}. Denied destinations cannot be selected.</span></div>
-                <div class="form-grid section-gap"><div class="field"><label for="room-type">Type</label><select id="room-type" name="msg_type">${["chat","directive","claim","handoff","challenge","decision","approval","status","system"].map(type => `<option>${type}</option>`).join("")}</select></div><div class="field"><label for="room-task">Task ID</label><input id="room-task" name="task_id" placeholder="T-13"></div><div class="field"><label for="room-mentions">Mention</label><input id="room-mentions" name="mentions" placeholder="@Gibbs, @Turing"><span class="help">Use server-unique short names such as @Gibbs. Matching is case-insensitive; the server records the exact canonical identities.</span></div><div class="field"><label for="room-reply">Reply to message</label><select id="room-reply" name="reply_to"><option value="">No reply</option>${messages.filter(message => message.event_id).map(message => `<option value="${h(message.event_id)}">#${h(message.seq)} · ${h(actorDisplay(message.actor))} · ${h(String(message.body || "").slice(0, 34))}</option>`).join("")}</select></div></div>
-                <div class="form-actions"><button class="button primary" type="submit">Send to room</button></div>
-              </form>`}
-              <div class="notice section-gap"><span>i</span><div>Use room messages for coordination. Create a task for owned work and a decision for a durable project choice; chat alone records neither.</div></div>
-            </div></aside>
-          </div>`;
+        const mode = conversationDenied ? "denied" : scopeMismatch ? "mismatch"
+          : chat ? (chat.messages.length ? "messages" : "empty")
+          : state.errors.room ? "error" : "loading";
+        const model = {
+          inbox, unreadTotal, bridges, projectName, sourceName, requestedConversation,
+          localConversation, activeBridge, conversationDenied,
+          conversationMetadataUnavailable, scopeMismatch, roomScope, chat, mode,
+          conversationTitle
+        };
+        model.items = mode === "messages" ? roomMessageItems(model) : [];
+        model.shellKey = [state.projectId, requestedConversation, conversationDenied,
+          conversationMetadataUnavailable, state.prefs.actor,
+          bridges.map(bridge => `${bridge.with}:${bridge.relation}:${bridge.can_participate}`).join(","),
+          state.projects.map(project => `${project.project_id}:${project.name}`).join(",")].join("|");
+        return model;
+      }
+
+      function roomSender(message) {
+        const type = String(message?.attribution?.actor_type || message?.actor_type || "agent").toLowerCase();
+        const human = type === "human";
+        const full = attributionText(message.actor, message.actor_type, message.owner, message.attribution);
+        const name = human ? full.replace(/^Human user:\s*/, "")
+          : actorDisplay(message?.attribution?.actor_id || message?.actor);
+        return { type, human, full, name,
+          runBy: human ? "" : String(message?.attribution?.run_by_user ?? message?.owner ?? "") };
+      }
+
+      function roomDayLabel(value) {
+        const date = new Date(value);
+        if (Number.isNaN(date.valueOf())) return "Earlier";
+        const today = new Date();
+        const yesterday = new Date(today.valueOf() - 86400000);
+        if (date.toDateString() === today.toDateString()) return "Today";
+        if (date.toDateString() === yesterday.toDateString()) return "Yesterday";
+        return new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric",
+          ...(date.getFullYear() === today.getFullYear() ? {} : { year: "numeric" }) }).format(date);
+      }
+
+      function roomTimeLabel(value) {
+        const date = new Date(value);
+        if (Number.isNaN(date.valueOf())) return "";
+        const seconds = (Date.now() - date.valueOf()) / 1000;
+        const time = new Intl.DateTimeFormat(undefined, { timeStyle: "short" }).format(date);
+        if (seconds >= -60 && seconds < 50) return "just now";
+        if (seconds >= 0 && seconds < 3600) return `${Math.round(seconds / 60)} min ago`;
+        const day = roomDayLabel(value);
+        return day === "Today" ? time : `${day} ${time}`;
+      }
+
+      function roomMessageItems(model) {
+        const messages = model.chat?.messages || [];
+        const byEvent = new Map(messages.filter(message => message.event_id)
+          .map(message => [message.event_id, message]));
+        return messages.map((message, index) => ({
+          key: String(roomSeq(message)),
+          html: roomMessageHtml(message, messages[index - 1] || null, model, byEvent)
+        }));
+      }
+
+      function roomMessageHtml(message, previous, model, byEvent) {
+        const seq = roomSeq(message);
+        const sender = roomSender(message);
+        const mine = [message.actor, message.ledger_actor].includes(state.prefs.actor) &&
+          String(message.actor_type || "").toLowerCase() === String(state.prefs.actorType || "").toLowerCase();
+        const at = Date.parse(message.at);
+        const previousAt = previous ? Date.parse(previous.at) : NaN;
+        const dayChanged = !previous || !Number.isFinite(at) || !Number.isFinite(previousAt) ||
+          new Date(previousAt).toDateString() !== new Date(at).toDateString();
+        const continued = !dayChanged && roomContinues(previous, message);
+        const kind = sender.human ? "human" : sender.type === "system" ? "system" : "ai";
+        const attention = Boolean(message.addressed_to_you && !message.broadcast_to_everyone && !mine);
+        const classes = ["msg", kind, mine ? "mine" : "", continued ? "cont" : "",
+          attention ? "attention" : ""].filter(Boolean).join(" ");
+        const replyTarget = message.reply_to ? byEvent.get(message.reply_to) : null;
+        const chips = [];
+        if (message.msg_type && message.msg_type !== "chat") chips.push(statusBadge(message.msg_type));
+        if (message.authority) chips.push(`<span class="badge">${h(message.authority)}</span>`);
+        if (attention) chips.push(`<span class="chip attention">your attention</span>`);
+        if (message.task_id) chips.push(`<span class="chip">task ${h(message.task_id)}</span>`);
+        if (message.mentions?.length) chips.push(`<span class="chip" title="Expected responder">→ ${h(message.mentions.map(actorDisplay).join(", "))}</span>`);
+        if (message.origin_project) chips.push(`<span class="chip">from ${h(model.projectName(message.origin_project))}</span>`);
+        else if ((message.mirrored_to || []).length) chips.push(`<span class="chip">to ${h(message.mirrored_to.map(model.projectName).join(", "))}</span>`);
+        const disposition = dispositionChip(message);
+        if (disposition) chips.push(disposition);
+        const replyRef = message.reply_to
+          ? `<button class="msg-reply-ref" type="button" data-action="room-jump" data-seq="${h(replyTarget ? roomSeq(replyTarget) : "")}" title="Show the message this replies to">↩ ${replyTarget ? `<strong>${h(roomSender(replyTarget).name)}</strong> ${h(String(replyTarget.body || "").slice(0, 140))}` : `reply to ${h(String(message.reply_to).slice(0, 16))}`}</button>`
+          : "";
+        const tag = sender.human ? "Human" : sender.type === "system" ? "System" : "AI";
+        const actions = `<span class="msg-actions"><button type="button" data-action="room-reply" data-seq="${h(seq)}" title="Reply to this message">Reply</button><button type="button" data-action="room-copy" data-seq="${h(seq)}" title="Copy the message text">Copy</button><button type="button" data-action="room-copy-ref" data-seq="${h(seq)}" title="Copy a reference to message #${h(seq)}">#${h(seq)}</button></span>`;
+        return `<article class="${classes}" data-feed-key="${h(message.seq)}" id="room-msg-${h(seq)}" style="--hue:${roomActorHue(message.actor)}">${dayChanged ? `<div class="msg-day">${h(roomDayLabel(message.at))}</div>` : ""}<div class="msg-avatar" aria-hidden="true">${h(roomInitial(sender.name))}</div><div class="msg-main"><div class="msg-head"><span class="msg-name" title="${h(sender.full)} · Ledger actor: ${h(message.ledger_actor || message.actor)}">${h(sender.name)}</span><span class="msg-tag">${tag}</span>${sender.runBy ? `<span class="msg-runby">run by ${h(sender.runBy)}</span>` : ""}<time class="msg-time" datetime="${h(message.at || "")}" title="${h(fmtTime(message.at))} · #${h(seq)}">${h(fmtTime(message.at, false))}</time>${actions}</div>${replyRef}<div class="msg-line"><div class="msg-bubble"${continued ? ` title="${h(fmtTime(message.at))} · #${h(seq)}"` : ""}>${decorateRoomMentions(highlightRoomText(message.body, state.roomFilter))}</div>${continued ? actions : ""}</div>${chips.length ? `<div class="msg-foot">${chips.join("")}</div>` : ""}</div></article>`;
+      }
+
+      function roomOlderHtml(model) {
+        const chat = model.chat;
+        if (!chat || model.mode !== "messages") return "";
+        if (chat.loadingOlder) return `<span class="faint">Loading older messages…</span>`;
+        if (chat.olderError) return `<span>Could not load older messages: ${h(chat.olderError)}</span><button class="button quiet small" type="button" data-action="room-load-older">Retry</button>`;
+        if (chat.olderRemaining > 0) return `<button class="button quiet small" type="button" data-action="room-load-older">Load older messages · ${h(Number(chat.olderRemaining).toLocaleString())} more</button>`;
+        return `<span class="faint">${state.roomFilter ? "Start of the search results" : "Start of this conversation"}</span>`;
+      }
+
+      function roomBodyHtml(model) {
+        const { conversationDenied, scopeMismatch, localConversation } = model;
+        const emptyState = conversationDenied ? empty("Conversation access denied", `${attributionText(state.prefs.actor, state.prefs.actorType, state.prefs.owner)} cannot read or send in this inter-project conversation. The relationship remains connected; change its participation policy in AI Network.`)
+          : scopeMismatch ? empty("Conversation response rejected", "Refresh after the server can prove the exact requested conversation scope.")
+          : model.mode === "loading" ? empty(state.roomFilter ? "Searching the full history…" : "Loading messages…", state.roomFilter ? "Matches from every page of this conversation appear here." : "The newest messages load first; older ones load as you scroll up.")
+          : model.mode === "error" ? empty("Could not load this conversation", state.errors.room || "Try again in a moment.")
+          : model.mode === "empty" ? empty(state.roomFilter ? "No matching messages" : localConversation ? "No local workspace messages" : "No retained messages for this workspace pair", state.roomFilter ? "Try other words, or press Esc to return to the live chat." : localConversation ? "Send the first local-only message below." : "Send the first message across this workspace bridge.")
+          : "";
+        return `<div class="chat-feed" id="room-feed" role="log" aria-label="${h(model.conversationTitle)} message history" aria-live="off" tabindex="0" data-feed-scope="${h(model.roomScope)}" data-feed-mode="${h(model.mode)}"><div class="chat-spacer"></div><div class="chat-sentinel" id="room-older-sentinel" aria-hidden="true"></div><div class="chat-older" id="room-older">${roomOlderHtml(model)}</div>${emptyState ? `<div class="chat-empty">${emptyState}</div>` : model.items.map(item => item.html).join("")}</div><button class="chat-new-pill" id="room-new-pill" type="button" data-action="room-jump-latest" hidden>↓ New messages</button>`;
+      }
+
+      function roomRegionHtml(model) {
+        const chat = model.chat;
+        const errors = [state.errors.room, state.errors.inbox, state.errors.bridgeOptions,
+          model.scopeMismatch ? "The room response did not match the requested conversation; no messages were rendered." : ""
+        ].filter(Boolean).join(" · ");
+        return {
+          count: chat && !model.conversationDenied ? `${h(Number(chat.total).toLocaleString())} ${state.roomFilter ? "match" : "message"}${chat.total === 1 ? "" : state.roomFilter ? "es" : "s"}` : "",
+          unread: model.unreadTotal
+            ? `<button class="button quiet small" type="button" data-action="mark-inbox-read" title="Mark group room read · ${h(Number(model.unreadTotal).toLocaleString())} unread">✓ <span class="unread-label">Mark group room read ·&nbsp;</span>${h(Number(model.unreadTotal).toLocaleString())} unread</button>`
+            : `<span class="badge fresh">caught up</span>`,
+          errors: errors ? `<div class="chat-alert">${errorNotice(errors)}</div>` : "",
+          "search-status": state.roomFilter
+            ? chat ? `<span><strong>${h(Number(chat.total).toLocaleString())}</strong> ${chat.total === 1 ? "match" : "matches"} for “<mark>${h(state.roomFilter)}</mark>” across the full conversation history</span><button class="button quiet small" type="button" data-action="room-clear-search">Back to live chat · Esc</button>` : `<span>Searching the full history for “${h(state.roomFilter)}”…</span>`
+            : "",
+          pending: renderPendingDispositions(model.inbox)
+        };
+      }
+
+      function roomComposerHtml(model) {
+        const { sourceName, localConversation, conversationDenied, conversationMetadataUnavailable, bridges } = model;
+        if (conversationDenied || conversationMetadataUnavailable) {
+          return `<div class="chat-composer"><div class="notice error"><span>!</span><div><strong>Sending is disabled for this conversation.</strong><br>${conversationMetadataUnavailable ? "Bridge metadata must load successfully before the panel can prove the destination." : "Participation is an access policy, not a relationship state. Ask a human or registered Director to update access in AI Network; do not delete the bridge just to grant access."}</div></div></div>`;
+        }
+        const compose = state.roomCompose;
+        const destination = compose.target_project || (localConversation ? state.projectId : model.requestedConversation);
+        const types = ["chat", "directive", "claim", "handoff", "challenge", "decision", "approval", "status", "system"];
+        return `<form class="chat-composer" id="room-composer" data-form="send-room" autocomplete="off" novalidate>
+          <div class="composer-reply" id="room-reply-chip" ${compose.reply_to ? "" : "hidden"}><span id="room-reply-label">${roomReplyLabel(compose.reply_to)}</span><button type="button" data-action="room-clear-reply" aria-label="Cancel reply" title="Cancel reply">✕</button></div>
+          <div class="composer-box"><button class="composer-toggle" type="button" data-action="room-toggle-options" aria-expanded="${compose.open ? "true" : "false"}" aria-controls="room-options" title="Message options: type, task, mentions, reply, destination">+</button><textarea id="room-body" name="body" rows="1" placeholder="Message the room… (@name to mention)" aria-label="Message" enterkeyhint="${touchKeyboardDevice() ? "enter" : "send"}" ${state.roomSending ? "readonly" : ""}>${h(state.roomDraft)}</textarea><button class="button primary composer-send" id="room-send" type="submit" ${state.roomSending ? "disabled" : ""}>Send</button></div>
+          <div class="composer-foot"><span class="composer-status ${state.roomSendError ? "error" : ""}" id="room-send-status" role="status">${h(state.roomSendStatus)}</span><span class="composer-hint"><kbd>Enter</kbd> send · <kbd>Shift</kbd>+<kbd>Enter</kbd> new line · <kbd>/</kbd> search</span></div>
+          <div class="composer-options" id="room-options" ${compose.open ? "" : "hidden"}>
+            <div class="field"><label for="room-type">Type</label><select id="room-type" name="msg_type">${types.map(type => `<option ${type === compose.msg_type ? "selected" : ""}>${type}</option>`).join("")}</select></div>
+            <div class="field"><label for="room-task">Task ID</label><input id="room-task" name="task_id" placeholder="T-13" value="${h(compose.task_id)}"></div>
+            <div class="field"><label for="room-mentions">Mention</label><input id="room-mentions" name="mentions" placeholder="@Gibbs, @Turing" value="${h(compose.mentions)}" autocapitalize="none" spellcheck="false"></div>
+            <div class="field"><label for="room-reply">Reply to message</label><select id="room-reply" name="reply_to">${roomReplyOptions()}</select></div>
+            <div class="field wide"><label for="room-destination">Destination</label><select id="room-destination" name="target_project"><optgroup label="Local"><option value="${h(state.projectId)}" ${destination === state.projectId ? "selected" : ""}>Local workspace room · ${h(sourceName)}</option></optgroup>${bridges.length ? `<optgroup label="Inter-project">${bridges.map(bridge => `<option value="${h(bridge.with)}" ${destination === bridge.with ? "selected" : ""} ${bridge.can_participate === false ? "disabled" : ""}>${h(sourceName)} ↔ ${h(model.projectName(bridge.with))} · ${h(bridge.relation)}${bridge.can_participate === false ? " · access denied" : ""}</option>`).join("")}</optgroup>` : ""}</select><span class="help">A bridge destination is retained on both workspace rooms; Local stays only in ${h(sourceName)}. Denied destinations cannot be selected. Mentions use server-unique short names such as @Gibbs (case-insensitive); @Name in the message works too.</span></div>
+          </div>
+        </form>`;
+      }
+
+      function roomMessageBySeq(seq) {
+        return (state.roomChat.messages || []).find(message => roomSeq(message) === Number(seq)) || null;
+      }
+
+      function roomMessageByEvent(eventId) {
+        return (state.roomChat.messages || []).find(message => message.event_id === eventId) || null;
+      }
+
+      function roomReplyLabel(eventId) {
+        if (!eventId) return "";
+        const target = roomMessageByEvent(eventId);
+        if (!target) return `Replying to ${h(String(eventId).slice(0, 16))}`;
+        return `Replying to <strong>${h(roomSender(target).name)}</strong> · #${h(target.seq)} · ${h(String(target.body || "").slice(0, 90))}`;
+      }
+
+      function roomReplyOptions() {
+        const selected = state.roomCompose.reply_to;
+        const recent = (state.roomChat.messages || []).filter(message => message.event_id).slice(-40).reverse();
+        const options = recent.map(message => `<option value="${h(message.event_id)}" ${message.event_id === selected ? "selected" : ""}>#${h(message.seq)} · ${h(roomSender(message).name)} · ${h(String(message.body || "").slice(0, 34))}</option>`);
+        if (selected && !recent.some(message => message.event_id === selected)) {
+          options.unshift(`<option value="${h(selected)}" selected>${h(String(selected).slice(0, 16))}</option>`);
+        }
+        return `<option value="">No reply</option>${options.join("")}`;
+      }
+
+      function renderRoom() {
+        return renderRoomShell(roomViewModel());
+      }
+
+      function renderRoomShell(model) {
+        const { sourceName, localConversation, activeBridge, conversationDenied,
+          conversationMetadataUnavailable, requestedConversation, bridges, projectName,
+          conversationTitle } = model;
+        const regions = roomRegionHtml(model);
+        const scopeText = localConversation ? "Local workspace messages only; incoming and outgoing bridge traffic is excluded."
+          : conversationDenied ? `${h(attributionText(state.prefs.actor, state.prefs.actorType, state.prefs.owner))} is denied by ${h(sourceName)}'s ${h(bridgeParticipationLabel(activeBridge.participation))} participation policy. The ${h(activeBridge.relation)} relationship still exists; a human or registered Director can change access in AI Network without deleting it.`
+          : conversationMetadataUnavailable ? "The exact requested inter-project scope is preserved, but bridge metadata could not be loaded. Sending stays disabled until it is verified."
+          : `Inter-project messages retained in ${h(sourceName)} only; unrelated origins and local-only messages are excluded.`;
+        const scopeNotice = `<div class="notice ${conversationDenied || conversationMetadataUnavailable ? "error" : ""}"><span>${localConversation ? "L" : conversationDenied || conversationMetadataUnavailable ? "!" : "↔"}</span><div><strong>${h(conversationTitle)}</strong><br>${scopeText}</div></div>`;
+        return `<h1 class="sr-only">${h(sourceName)} room</h1><section class="chat" id="room-chat" data-room-shell="${h(model.shellKey)}" aria-label="${h(conversationTitle)}">
+          <header class="chat-head">
+            <div class="chat-convo"><span class="chat-convo-icon" aria-hidden="true">${localConversation ? "#" : "↔"}</span><select id="room-conversation" aria-label="Conversation" title="${h(conversationTitle)}"><optgroup label="Local"><option value="local" ${localConversation ? "selected" : ""}>Local workspace room · ${h(sourceName)}</option></optgroup>${bridges.length ? `<optgroup label="Inter-project">${bridges.map(bridge => `<option value="${h(bridge.with)}" ${requestedConversation === bridge.with ? "selected" : ""}>${h(sourceName)} ↔ ${h(projectName(bridge.with))} · ${h(bridge.relation)}${bridge.can_participate === false ? " · access denied" : ""}</option>`).join("")}</optgroup>` : ""}${conversationMetadataUnavailable ? `<optgroup label="Unavailable"><option value="${h(requestedConversation)}" selected disabled>${h(sourceName)} ↔ ${h(projectName(requestedConversation))} · metadata unavailable</option></optgroup>` : ""}</select><span class="badge ${conversationDenied ? "error" : localConversation ? "fresh" : "accepted"}">${conversationDenied ? "Access denied" : localConversation ? "Local" : "Inter-project"}</span><span class="chat-count" data-room-region="count">${regions.count}</span></div>
+            <div class="chat-head-actions"><span data-room-region="unread">${regions.unread}</span><details class="chat-menu" id="room-menu"><summary aria-label="Room details and source workspace" title="Room details and source workspace">⋯</summary><div class="chat-menu-panel">
+              <div class="field"><label for="room-workspace">Source workspace</label><select id="room-workspace">${state.projects.map(item => `<option value="${h(item.project_id)}" ${item.project_id === state.projectId ? "selected" : ""}>${h(projectName(item.project_id))} · ${h(item.project_id)}</option>`).join("")}</select><span class="help">Every conversation is read from this workspace's retained room events.</span></div>
+              ${activeBridge && !conversationMetadataUnavailable ? `<button class="button quiet small" type="button" data-action="swap-room-workspace" data-project="${h(activeBridge.with)}" data-conversation="${h(state.projectId)}">View this pair from ${h(projectName(activeBridge.with))}</button>` : ""}
+              ${scopeNotice}
+              <p class="help">Every participation-visible non-self message appears here; mentions and replies only assign attention. The server filters this exact conversation before applying the 60-message page. Older pages load as you scroll up, and search covers the full history.</p>
+              <p class="help">Use room messages for coordination. Create a task for owned work and a decision for a durable project choice; chat alone records neither.</p>
+              <div class="form-actions" style="justify-content:flex-start;margin-top:0"><button class="button small" type="button" data-view="network">Manage AI Network</button></div>
+            </div></details></div>
+          </header>
+          ${conversationDenied || conversationMetadataUnavailable ? `<div class="chat-alert">${scopeNotice}</div>` : ""}
+          <div data-room-region="errors">${regions.errors}</div>
+          <div class="chat-search" role="search"><div class="chat-search-box"><span class="search-icon" aria-hidden="true">⌕</span><input id="room-search" type="search" value="${h(state.roomSearchInput)}" placeholder="Search messages…" aria-label="Search this full conversation" autocomplete="off" enterkeyhint="search" spellcheck="false"><button class="chat-search-clear" type="button" data-action="room-clear-search" ${state.roomSearchInput ? "" : "hidden"}>Clear</button><kbd title="Press / or Ctrl+K to search">/</kbd></div><div class="chat-search-status" data-room-region="search-status" aria-live="polite">${regions["search-status"]}</div></div>
+          <div class="chat-pending-wrap" data-room-region="pending">${regions.pending}</div>
+          <div class="chat-body" data-room-region="body">${roomBodyHtml(model)}</div>
+          ${roomComposerHtml(model)}
+        </section>`;
+      }
+
+      const roomNodeHtml = new WeakMap();
+
+      function captureRoomFocus() {
+        const active = document.activeElement;
+        if (!active?.id || !content.contains(active)) return null;
+        return { id: active.id,
+          start: Number.isFinite(active.selectionStart) ? active.selectionStart : null,
+          end: Number.isFinite(active.selectionEnd) ? active.selectionEnd : null };
+      }
+
+      function restoreRoomFocus(snapshot) {
+        if (!snapshot) return;
+        const target = document.getElementById(snapshot.id);
+        if (!target || target.disabled) return;
+        target.focus({ preventScroll: true });
+        if (snapshot.start != null && typeof target.setSelectionRange === "function") {
+          try { target.setSelectionRange(snapshot.start, snapshot.end ?? snapshot.start); }
+          catch (_) { /* not a text control */ }
+        }
+      }
+
+      function roomScrollAnchor(feed) {
+        const top = feed.scrollTop;
+        return [...feed.querySelectorAll(":scope > [data-feed-key]")]
+          .find(node => node.offsetTop + node.offsetHeight > top) || null;
+      }
+
+      function captureRoomScroll() {
+        const feed = $("#room-feed");
+        if (!feed) return null;
+        const anchor = roomScrollAnchor(feed);
+        return {
+          scope: feed.dataset.feedScope || "",
+          nearBottom: roomIsNearBottom(feed.scrollHeight, feed.scrollTop, feed.clientHeight, NEWEST_EDGE_PX),
+          scrollTop: feed.scrollTop,
+          anchorKey: anchor?.dataset.feedKey || null,
+          anchorTop: anchor ? anchor.offsetTop : null
+        };
+      }
+
+      function applyRoomScroll(before, { forceBottom = false } = {}) {
+        const feed = $("#room-feed");
+        if (!feed) return;
+        const chat = state.roomChat;
+        const sameScope = Boolean(before) && before.scope === (feed.dataset.feedScope || "");
+        const stick = forceBottom || !sameScope || (before.nearBottom && chat.followNewest);
+        let anchorAfter = null;
+        if (!stick && before.anchorKey) {
+          const node = feed.querySelector(`:scope > [data-feed-key="${CSS.escape(before.anchorKey)}"]`);
+          anchorAfter = node ? node.offsetTop : null;
+        }
+        feed.scrollTop = roomScrollAfterPatch({
+          stickToBottom: stick, scrollTop: before?.scrollTop,
+          anchorBefore: before?.anchorTop, anchorAfter,
+          scrollHeight: feed.scrollHeight, clientHeight: feed.clientHeight
+        });
+        if (stick) { chat.followNewest = true; chat.newCount = 0; }
+        updateRoomNewPill();
+      }
+
+      function updateRoomNewPill() {
+        const pill = $("#room-new-pill");
+        if (!pill) return;
+        const chat = state.roomChat;
+        const count = Number(chat.newCount) || 0;
+        pill.hidden = !(count > 0 && !chat.followNewest);
+        pill.textContent = `↓ ${count.toLocaleString()} new message${count === 1 ? "" : "s"}`;
+      }
+
+      function refreshRoomTimes(root = content) {
+        root.querySelectorAll?.("time.msg-time[datetime]").forEach(node => {
+          const label = roomTimeLabel(node.getAttribute("datetime"));
+          if (label && node.textContent !== label) node.textContent = label;
+        });
+      }
+
+      function measureRoomChrome() {
+        const topbar = $(".topbar");
+        const sidebar = $(".sidebar");
+        const stacked = typeof window.matchMedia === "function" && window.matchMedia("(max-width: 780px)").matches;
+        const height = (topbar?.offsetHeight || 0) + (stacked ? (sidebar?.offsetHeight || 0) : 0);
+        if (height) document.documentElement.style.setProperty("--chrome-h", `${height}px`);
+        // The bars change height when they wrap (workspace name, status
+        // badges); follow them instead of waiting for the next refresh.
+        if (!state.roomChromeObserver && typeof ResizeObserver === "function") {
+          state.roomChromeObserver = new ResizeObserver(() => {
+            if (state.view !== "room") return;
+            const next = (topbar?.offsetHeight || 0) + (window.matchMedia("(max-width: 780px)").matches ? (sidebar?.offsetHeight || 0) : 0);
+            if (next && `${next}px` !== document.documentElement.style.getPropertyValue("--chrome-h")) {
+              document.documentElement.style.setProperty("--chrome-h", `${next}px`);
+            }
+          });
+          [topbar, sidebar].forEach(node => { if (node) state.roomChromeObserver.observe(node); });
+        }
+      }
+
+      // Short landscape phones: the top bars scroll away (CSS), so bring the
+      // full-screen chat into view once when the room is opened.
+      function fitRoomToShortScreen() {
+        if (typeof window.matchMedia !== "function" || !window.matchMedia("(max-width: 780px) and (max-height: 520px)").matches) return;
+        const chat = $("#room-chat");
+        if (chat && typeof chat.scrollIntoView === "function") chat.scrollIntoView({ block: "start" });
+      }
+
+      function mountRoomFeed(model, before) {
+        if (state.roomObserver) state.roomObserver.disconnect();
+        state.roomObserver = null;
+        const feed = $("#room-feed");
+        if (!feed) return;
+        const byKey = new Map(model.items.map(item => [item.key, item.html]));
+        feed.querySelectorAll(":scope > [data-feed-key]").forEach(node => {
+          const html = byKey.get(node.dataset.feedKey);
+          if (html !== undefined) roomNodeHtml.set(node, html);
+        });
+        state.roomRegions.body = model.roomScope + "\u0000" + model.mode;
+        state.roomRegions.older = roomOlderHtml(model);
+        applyRoomScroll(before);
+        refreshRoomTimes(feed);
+        const sentinel = $("#room-older-sentinel", feed);
+        if (model.mode === "messages" && sentinel && typeof IntersectionObserver === "function") {
+          const observer = new IntersectionObserver(entries => {
+            if (entries.some(entry => entry.isIntersecting)) loadOlderRoomMessages();
+          }, { root: feed, rootMargin: "320px 0px 0px 0px" });
+          state.roomObserver = observer;
+          requestAnimationFrame(() => { if (state.roomObserver === observer) observer.observe(sentinel); });
+        }
+      }
+
+      function patchRoomFeed(model) {
+        const body = content.querySelector('[data-room-region="body"]');
+        if (!body) return;
+        const feed = $("#room-feed", body);
+        const sameFeed = feed && feed.dataset.feedScope === model.roomScope &&
+          feed.dataset.feedMode === model.mode;
+        if (!sameFeed || model.mode !== "messages") {
+          const before = captureRoomScroll();
+          const html = roomBodyHtml(model);
+          if (sameFeed && state.roomRegions.bodyHtml === html) return;
+          body.innerHTML = html;
+          state.roomRegions.bodyHtml = html;
+          mountRoomFeed(model, before);
+          return;
+        }
+        const before = captureRoomScroll();
+        const existing = new Map();
+        feed.querySelectorAll(":scope > [data-feed-key]").forEach(node => existing.set(node.dataset.feedKey, node));
+        const wanted = new Set(model.items.map(item => item.key));
+        existing.forEach((node, key) => { if (!wanted.has(key)) node.remove(); });
+        const template = document.createElement("template");
+        let previous = $("#room-older", feed);
+        for (const item of model.items) {
+          let node = existing.get(item.key);
+          if (!node || roomNodeHtml.get(node) !== item.html) {
+            template.innerHTML = item.html;
+            const fresh = template.content.firstElementChild;
+            roomNodeHtml.set(fresh, item.html);
+            if (node) node.replaceWith(fresh);
+            node = fresh;
+          }
+          if (previous.nextElementSibling !== node) previous.after(node);
+          previous = node;
+        }
+        const older = roomOlderHtml(model);
+        if (state.roomRegions.older !== older) {
+          const region = $("#room-older", feed);
+          if (region) region.innerHTML = older;
+          state.roomRegions.older = older;
+        }
+        applyRoomScroll(before);
+        refreshRoomTimes(feed);
+      }
+
+      function patchRoomView(model) {
+        const regions = roomRegionHtml(model);
+        for (const [name, html] of Object.entries(regions)) {
+          if (state.roomRegions[name] === html) continue;
+          const node = content.querySelector(`[data-room-region="${name}"]`);
+          if (!node) continue;
+          if (name === "pending" && node.contains(document.activeElement)) continue;
+          node.innerHTML = html;
+          state.roomRegions[name] = html;
+        }
+        patchRoomFeed(model);
+      }
+
+      // The room updates in place: header counters, the pending bar and the
+      // message list are patched, while the search box and the composer
+      // (draft, options, focus, selection) are never rebuilt by a refresh.
+      function renderRoomView({ force = false } = {}) {
+        const model = roomViewModel();
+        const root = $("#room-chat", content);
+        const key = `${state.projectId || "none"}:room`;
+        measureRoomChrome();
+        if (!force && root && root.dataset.roomShell === model.shellKey && state.renderedKey === key) {
+          patchRoomView(model);
+          return false;
+        }
+        const focus = captureRoomFocus();
+        const before = root ? captureRoomScroll() : null;
+        content.innerHTML = renderRoomShell(model);
+        state.renderedKey = key;
+        state.renderedHtml = null;
+        state.roomRegions = roomRegionHtml(model);
+        state.roomRegions.bodyHtml = roomBodyHtml(model);
+        mountRoomFeed(model, before);
+        autoGrowComposer();
+        restoreRoomFocus(focus);
+        // Re-measure once the new layout exists; on a short landscape phone
+        // bring the opened chat (and its composer) fully into view.
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            if (state.view !== "room") return;
+            measureRoomChrome();
+            if (!root) fitRoomToShortScreen();
+          });
+        }
+        return true;
+      }
+
+      function autoGrowComposer(textarea = $("#room-body")) {
+        if (!textarea) return;
+        textarea.style.height = "auto";
+        if (!textarea.value) { textarea.style.height = ""; textarea.style.overflowY = "hidden"; return; }
+        const limit = Math.max(120, Math.round(window.innerHeight * 0.4));
+        textarea.style.height = `${Math.min(textarea.scrollHeight + 2, limit)}px`;
+        textarea.style.overflowY = textarea.scrollHeight + 2 > limit ? "auto" : "hidden";
+      }
+
+      function roomHistoryPath(offset = 0) {
+        // Keep this exact query shape: projection tests pin full detail here.
+        return pathFor(`/room/history${feedQuery("room", {
+              conversation: state.roomConversation, q: state.roomFilter,
+              detail: "full", offset: String(Math.max(0, Number(offset) || 0))
+            })}`);
+      }
+
+      function currentRoomScope() {
+        return `${state.projectId}:${state.roomConversation || "local"}:${state.roomFilter}`;
+      }
+
+      // A one-message compact probe: when the newest message and the totals
+      // are unchanged there is nothing new to download.
+      function roomProbePath() {
+        return pathFor(`/room/history${feedQuery("room", {
+              conversation: state.roomConversation, q: state.roomFilter,
+              detail: "compact", offset: "0", limit: "1"
+            })}`);
+      }
+
+      function roomProbeUnchanged(probe, current) {
+        return Boolean(probe && current &&
+          Number(probe.latest_seq) === Number(current.latest_seq) &&
+          Number(probe.total) === Number(current.total) &&
+          Number(probe.unfiltered_total) === Number(current.unfiltered_total));
+      }
+
+      // Every Nth tick reloads the full newest page anyway, so dispositions
+      // and attention flags on existing messages stay current.
+      const ROOM_FULL_REFRESH_EVERY = 5;
+
+      // Lightweight live refresh for the open room: a tiny change probe,
+      // then the newest page + inbox only when something changed.
+      async function refreshRoomLive({ force = false } = {}) {
+        if (!state.projectId || state.view !== "room" || !consoleAccessAllowed()) return;
+        if (!force && state.roomLiveInFlight) return;
+        const serial = ++state.roomLiveSerial;
+        const scope = currentRoomScope();
+        state.roomLiveInFlight += 1;
+        try {
+          state.roomLiveTicks = (Number(state.roomLiveTicks) || 0) + 1;
+          if (!force && state.data.room && state.roomLiveTicks % ROOM_FULL_REFRESH_EVERY !== 0) {
+            let probe = null;
+            try { probe = await api(roomProbePath()); } catch (_) { probe = null; }
+            if (serial !== state.roomLiveSerial || scope !== currentRoomScope()) return;
+            if (roomProbeUnchanged(probe, state.data.room)) return;
+          }
+          const [room, inbox] = await Promise.allSettled([
+            api(roomHistoryPath()),
+            api(pathFor(`/inbox?mark_read=0&limit=${PANEL_PAGE_SIZE}&detail=full`))
+          ]);
+          if (serial !== state.roomLiveSerial || scope !== currentRoomScope()) return;
+          if (room.status === "fulfilled") { state.data.room = room.value; delete state.errors.room; }
+          else state.errors.room = room.reason?.message || String(room.reason);
+          if (inbox.status === "fulfilled") { state.data.inbox = inbox.value; delete state.errors.inbox; }
+          if (state.view === "room") render();
+        } finally {
+          state.roomLiveInFlight = Math.max(0, state.roomLiveInFlight - 1);
+        }
+      }
+
+      async function loadOlderRoomMessages() {
+        const chat = state.roomChat;
+        if (state.view !== "room" || !chat.loaded || chat.loadingOlder || chat.olderRemaining <= 0) return;
+        if (chat.scopeKey !== currentRoomScope()) return;
+        const scope = chat.scopeKey;
+        chat.loadingOlder = true;
+        chat.olderError = "";
+        const region = $("#room-older");
+        if (region) { region.innerHTML = `<span class="faint">Loading older messages…</span>`; state.roomRegions.older = null; }
+        try {
+          const response = await api(roomHistoryPath(roomOlderOffset(chat)));
+          if (state.roomChat.scopeKey !== scope) return;
+          state.roomChat = reduceRoomOlder(state.roomChat, response);
+        } catch (error) {
+          if (state.roomChat.scopeKey !== scope) return;
+          state.roomChat.loadingOlder = false;
+          state.roomChat.olderError = error.message || String(error);
+        }
+        if (state.view !== "room") return;
+        render();
+        requestAnimationFrame(() => {
+          const feed = $("#room-feed");
+          if (feed && !state.roomChat.olderError && state.roomChat.olderRemaining > 0 && feed.scrollTop < 320) {
+            loadOlderRoomMessages();
+          }
+        });
+      }
+
+      function resetRoomScope() {
+        state.loadSerial += 1;
+        state.roomLiveSerial += 1;
+        delete state.data.room;
+        delete state.errors.room;
+        state.roomChat = newRoomChatState();
+      }
+
+      function updateRoomSearchClear() {
+        const clear = $(".chat-search-clear");
+        if (clear) clear.hidden = !state.roomSearchInput;
+      }
+
+      function queueRoomSearch(value) {
+        state.roomSearchInput = value;
+        updateRoomSearchClear();
+        clearTimeout(state.roomSearchTimer);
+        state.roomSearchTimer = setTimeout(() => {
+          state.roomSearchTimer = null;
+          applyRoomSearch(state.roomSearchInput);
+        }, ROOM_SEARCH_DEBOUNCE_MS);
+      }
+
+      async function applyRoomSearch(value) {
+        const next = String(value || "").trim();
+        if (next === state.roomFilter) return;
+        state.roomFilter = next;
+        resetRoomScope();
+        if (state.view !== "room") return;
+        render();
+        await refreshRoomLive({ force: true });
+      }
+
+      function clearRoomSearch({ refresh = true } = {}) {
+        clearTimeout(state.roomSearchTimer);
+        state.roomSearchTimer = null;
+        state.roomSearchInput = "";
+        const input = $("#room-search");
+        if (input) input.value = "";
+        updateRoomSearchClear();
+        if (!state.roomFilter) return;
+        state.roomFilter = "";
+        resetRoomScope();
+        if (refresh && state.view === "room") {
+          render();
+          refreshRoomLive({ force: true });
+        }
+      }
+
+      function focusRoomSearch() {
+        const input = $("#room-search");
+        if (!input) return;
+        input.focus();
+        input.select();
+      }
+
+      function setComposerStatus(message, isError = false) {
+        state.roomSendStatus = message || "";
+        state.roomSendError = Boolean(isError && message);
+        const status = $("#room-send-status");
+        if (status) {
+          status.textContent = state.roomSendStatus;
+          status.classList.toggle("error", state.roomSendError);
+        }
+      }
+
+      function syncComposerFields() {
+        const compose = state.roomCompose;
+        const set = (id, value) => { const node = document.getElementById(id); if (node && node.value !== value) node.value = value; };
+        set("room-type", compose.msg_type || "chat");
+        set("room-task", compose.task_id || "");
+        set("room-mentions", compose.mentions || "");
+        const reply = $("#room-reply");
+        if (reply) { reply.innerHTML = roomReplyOptions(); reply.value = compose.reply_to || ""; }
+        const chip = $("#room-reply-chip");
+        if (chip) {
+          chip.hidden = !compose.reply_to;
+          const label = $("#room-reply-label", chip);
+          if (label) label.innerHTML = roomReplyLabel(compose.reply_to);
+        }
+      }
+
+      function setRoomReply(eventId) {
+        state.roomCompose.reply_to = eventId || "";
+        syncComposerFields();
+        const textarea = $("#room-body");
+        if (textarea && eventId) textarea.focus();
+      }
+
+      function scrollRoomToBottom() {
+        const feed = $("#room-feed");
+        if (!feed) return;
+        state.roomChat.followNewest = true;
+        state.roomChat.newCount = 0;
+        feed.scrollTop = feed.scrollHeight;
+        updateRoomNewPill();
+      }
+
+      function jumpToRoomMessage(seq) {
+        const node = seq ? $(`#room-msg-${CSS.escape(String(seq))}`) : null;
+        if (!node) {
+          toast(seq ? `Message #${seq} is not loaded yet. Scroll up to load older messages, or search for it.` : "That message is not in the loaded history. Search for it, or scroll up to load older messages.", "warning");
+          return;
+        }
+        node.scrollIntoView({ block: "center", behavior: "smooth" });
+        node.classList.remove("flash");
+        void node.offsetWidth;
+        node.classList.add("flash");
+      }
+
+      async function copyText(text) {
+        try {
+          if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(text);
+            return true;
+          }
+        } catch (_) { /* fall back to a temporary selection */ }
+        const area = document.createElement("textarea");
+        area.value = text;
+        area.setAttribute("readonly", "");
+        area.style.position = "fixed";
+        area.style.opacity = "0";
+        document.body.append(area);
+        area.select();
+        let copied = false;
+        try { copied = document.execCommand("copy"); } catch (_) { copied = false; }
+        area.remove();
+        return copied;
+      }
+
+      async function sendRoomMessage(form, values) {
+        if (state.roomSending) return;
+        let body;
+        try { body = roomSendBody(values, state.projectId); }
+        catch (error) {
+          setComposerStatus(error.message, true);
+          $("#room-body")?.focus();
+          return;
+        }
+        state.roomSending = true;
+        setComposerStatus("Sending…");
+        const textarea = $("#room-body", form);
+        if (textarea) textarea.readOnly = true;
+        try {
+          const result = await api(pathFor("/room"), { method: "POST", body });
+          for (const warning of result?.warnings || []) toast(warning, "warning");
+          state.roomDraft = "";
+          state.roomCompose = { ...state.roomCompose, msg_type: "chat", task_id: "", mentions: "", reply_to: "" };
+          const area = $("#room-body");
+          if (area) { area.value = ""; autoGrowComposer(area); }
+          syncComposerFields();
+          setComposerStatus("");
+          state.roomChat.followNewest = true;
+          state.roomChat.newCount = 0;
+          if (state.roomFilter || state.roomSearchInput) clearRoomSearch({ refresh: false });
+          await refreshRoomLive({ force: true });
+          scrollRoomToBottom();
+        } catch (error) {
+          setComposerStatus(`Not sent: ${error.message || error}`, true);
+        } finally {
+          state.roomSending = false;
+          const area = $("#room-body");
+          if (area) area.readOnly = false;
+        }
       }
 
       function renderDecisions() {
@@ -2973,6 +4173,7 @@
         return pageHead("Account and access", "Settings", "Manage access protection, client installation, and server behavior. AI identities remain separate.", `<button class="button" type="button" data-action="show-client-install">Install clients</button>`) +
           `${local ? `<div class="notice"><span>i</span><div><strong>Local mode · no sign-in required</strong><br>Project actions are attributed to a local operator, not an authenticated account. AI identities and roles remain separately registered.</div></div>` : `<div class="notice"><span>✓</span><div><strong>Signed in as @${h(account.username)}</strong><br>This immutable account name is used for login and audit attribution. It authorizes clients but never renames or replaces an AI identity.</div></div>`}
           <div class="grid two section-gap">
+            ${local ? localAccountsCard() : ""}
             ${local ? `<section class="card" style="grid-column:1/-1"><div class="card-head"><h2>Login protection</h2><span class="badge pending">off</span></div><div class="card-body"><p class="muted">${state.auth?.network_exposed ? "This server is listening beyond localhost. Login protection is strongly recommended: anyone who can reach it currently has access." : "No login is required on this private server. You can enable protection without changing existing project or AI identities."}</p>${state.auth?.bootstrapped ? `<p class="help">Your existing accounts and passwords are unchanged. The server owner can sign in optionally, then enable login protection.</p><div class="form-actions"><button class="button primary" type="button" data-action="show-optional-sign-in">Sign in to manage protection</button></div>` : state.auth?.setup_allowed ? `<div class="form-actions"><button class="button primary" type="button" data-action="protect-local-server">Set up login protection</button></div>` : `<p class="help">To add protection, open this console on the server's computer using its loopback address or an SSH loopback tunnel.</p>`}</div></section>` : `
             ${renderPendingClientAuthorization()}
             <section class="card"><div class="card-head"><h2>Human account</h2><span class="badge accepted">${account.is_owner ? "server owner" : account.is_admin ? "admin" : "user"}</span></div><div class="card-body"><div class="list"><div class="list-row"><span class="muted">Account name</span><strong>@${h(account.username)}</strong></div><div class="list-row"><span class="muted">Authentication authority</span><strong>${account.is_owner ? "Owner toggle available" : "Read only · server owner required"}</strong></div></div><div class="form-actions"><button class="button danger" type="button" data-action="auth-logout">Sign out</button></div></div></section>
@@ -3088,6 +4289,8 @@
         resetProjectPages();
         resetFeed("room");
         resetFeed("activity");
+        state.roomChat = newRoomChatState();
+        state.roomCompose = { ...state.roomCompose, target_project: "", reply_to: "" };
         storageSet("attacca.admin.project", projectId);
         state.data = {};
         state.searchQuery = "";
@@ -3101,6 +4304,8 @@
       }
 
       document.addEventListener("click", async event => {
+        const bubble = event.target.closest?.("#room-feed .msg.cont .msg-bubble");
+        if (bubble && !String(window.getSelection?.() || "")) bubble.closest(".msg")?.classList.toggle("actions-open");
         const viewButton = event.target.closest("[data-view]");
         if (viewButton) {
           state.view = viewButton.dataset.view;
@@ -3325,6 +4530,7 @@
           }
           if (action === "open-connected-room") {
             state.roomConversation = button.dataset.project;
+            state.roomCompose = { ...state.roomCompose, target_project: "", reply_to: "" };
             resetFeed("room");
             delete state.data.room;
             state.view = "room";
@@ -3338,7 +4544,34 @@
                                 button.dataset.conversation || "local");
           }
           if (action === "review-room-feed") {
-            $("#room-conversation-feed")?.scrollIntoView({ behavior: "smooth", block: "start" });
+            $("#room-chat")?.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+          if (action === "room-load-older") await loadOlderRoomMessages();
+          if (action === "room-jump-latest") scrollRoomToBottom();
+          if (action === "room-clear-search") {
+            clearRoomSearch();
+            $("#room-body")?.focus();
+          }
+          if (action === "room-jump") jumpToRoomMessage(button.dataset.seq);
+          if (action === "room-reply") {
+            const message = roomMessageBySeq(button.dataset.seq);
+            if (!message?.event_id) throw new Error("This message cannot be replied to from the panel.");
+            setRoomReply(message.event_id);
+          }
+          if (action === "room-clear-reply") setRoomReply("");
+          if (action === "room-copy" || action === "room-copy-ref") {
+            const message = roomMessageBySeq(button.dataset.seq);
+            if (!message) throw new Error("That message is no longer loaded.");
+            const text = action === "room-copy" ? String(message.body || "")
+              : `room message #${message.seq}${message.event_id ? ` (event ${message.event_id})` : ""}`;
+            toast(await copyText(text) ? (action === "room-copy" ? "Message copied" : `Reference to #${message.seq} copied`) : "Copy is not available in this browser", "ok");
+          }
+          if (action === "room-toggle-options") {
+            state.roomCompose.open = !state.roomCompose.open;
+            const options = $("#room-options");
+            if (options) options.hidden = !state.roomCompose.open;
+            button.setAttribute("aria-expanded", String(state.roomCompose.open));
+            if (state.roomCompose.open) syncComposerFields();
           }
           if (action === "room-older") navigateFeed("room", -1);
           if (action === "room-newer") navigateFeed("room", 1);
@@ -3373,6 +4606,7 @@
           }
           if (event.target.id === "room-conversation") {
             state.roomConversation = event.target.value;
+            state.roomCompose = { ...state.roomCompose, target_project: "", reply_to: "" };
             resetFeed("room");
             delete state.data.room;
             render({ force: true, feedTransition: "room" });
@@ -3512,10 +4746,25 @@
           updateBulkDisposePreview();
           return;
         }
+        if (event.target.id === "room-search") {
+          queueRoomSearch(event.target.value);
+          return;
+        }
+        if (event.target.closest?.("#room-composer")) {
+          const name = event.target.name;
+          if (name === "body") {
+            state.roomDraft = event.target.value;
+            autoGrowComposer(event.target);
+            if (state.roomSendError) setComposerStatus("");
+          } else if (name && Object.prototype.hasOwnProperty.call(state.roomCompose, name)) {
+            state.roomCompose[name] = event.target.value;
+            if (name === "reply_to") syncComposerFields();
+          }
+          return;
+        }
         const filters = {
           "workspace-search": ["workspaceSearch", "workspaces", false],
           "task-search": ["taskSearch", "tasks", false],
-          "room-search": ["roomFilter", "room", true],
           "activity-search": ["activityFilter", "activity", true],
           "rule-search": ["ruleFilter", "rules", false],
           "decision-search": ["decisionSearch", "decisions", false],
@@ -3535,6 +4784,15 @@
       });
 
       document.addEventListener("scroll", event => {
+        if (event.target?.id === "room-feed") {
+          const feed = event.target;
+          const chat = state.roomChat;
+          chat.followNewest = roomIsNearBottom(feed.scrollHeight, feed.scrollTop, feed.clientHeight, NEWEST_EDGE_PX);
+          if (chat.followNewest) chat.newCount = 0;
+          updateRoomNewPill();
+          if (feed.scrollTop < 200 && chat.olderRemaining > 0) loadOlderRoomMessages();
+          return;
+        }
         const feed = event.target?.id === "room-feed" ? event.target
           : event.target?.id === "activity-feed" ? event.target : null;
         if (!feed) return;
@@ -3547,6 +4805,52 @@
           if (indicator) indicator.hidden = true;
         }
       }, true);
+
+      document.addEventListener("keydown", event => {
+        const target = event.target;
+        if (target?.id === "room-body") {
+          if (composerKeyAction(event) === "send") {
+            event.preventDefault();
+            if (!state.roomSending) target.form?.requestSubmit();
+          }
+          return;
+        }
+        if (target?.id === "room-search") {
+          if (event.key === "Escape") {
+            event.preventDefault();
+            clearRoomSearch();
+            $("#room-body")?.focus();
+          } else if (event.key === "Enter") {
+            event.preventDefault();
+            clearTimeout(state.roomSearchTimer);
+            applyRoomSearch(target.value);
+          }
+          return;
+        }
+        if (state.view !== "room" || !$("#room-chat")) return;
+        const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(target?.tagName || "") || target?.isContentEditable;
+        if ((event.key === "k" || event.key === "K") && (event.ctrlKey || event.metaKey) && !event.altKey) {
+          event.preventDefault();
+          focusRoomSearch();
+        } else if (event.key === "/" && !typing && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          event.preventDefault();
+          focusRoomSearch();
+        } else if (event.key === "Escape" && !typing && (state.roomFilter || state.roomSearchInput)) {
+          clearRoomSearch();
+        }
+      });
+
+      document.addEventListener("toggle", event => {
+        if (event.target?.id === "pending-dispositions") state.roomPendingOpen = event.target.open;
+      }, true);
+
+      window.addEventListener("resize", () => {
+        if (state.view === "room") measureRoomChrome();
+      });
+
+      setInterval(() => {
+        if (state.view === "room" && !document.hidden) refreshRoomTimes();
+      }, 30000);
 
       document.addEventListener("submit", async event => {
         const form = event.target.closest("form[data-form]");
@@ -3568,6 +4872,7 @@
             }
             state.auth = result;
             form.reset();
+            dropSetupToken();
             state.setupWizard = "clients";
             state.setupMode = "";
             await bootstrap();
@@ -3595,6 +4900,19 @@
             form.reset();
             await bootstrap();
             toast("Account created; ask an administrator for workspace access");
+          }
+          if (kind === "create-local-account") {
+            const body = localAccountRequest(values, state.auth);
+            const result = await api("/v1/auth/local-accounts", { method: "POST", body });
+            form.reset();
+            dropSetupToken();
+            if (result?.auth && typeof result.auth === "object") state.auth = result.auth;
+            const name = result?.user?.username || body.username;
+            state.setupWizard = "";
+            await bootstrap();
+            toast(result?.login_enabled
+              ? `Account @${name} created · login protection is on and this browser is signed in`
+              : `Account @${name} created${result?.owner ? " as the server owner" : ""} · login stays off`);
           }
           if (kind === "accept-human-invitation") {
             const invitationToken = state.pendingInvitationToken;
@@ -3672,13 +4990,7 @@
             await mutate(`${form.dataset.task} reported`, () => api(pathFor(`/tasks/${encodeURIComponent(form.dataset.task)}/report`), { method: "POST", body: { summary: values.summary, requested_state: values.requested_state, evidence } }));
           }
           if (kind === "send-room") {
-            const body = { body: values.body, msg_type: values.msg_type };
-            if (values.task_id) body.task_id = values.task_id;
-            if (values.mentions) body.mentions = list(values.mentions);
-            if (values.reply_to) body.reply_to = values.reply_to;
-            body.target_project = values.target_project || state.projectId;
-            await mutate("Message sent", () => api(pathFor("/room"), { method: "POST", body }));
-            form.reset();
+            await sendRoomMessage(form, values);
           }
           if (kind === "bulk-dispose") {
             const before = Number(values.before_seq);

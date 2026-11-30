@@ -31,6 +31,71 @@ Git tags in this repository, so versions are dated by their bump commit.
 - Verified direct GitHub marketplace installation commands for Codex and
   Claude Code, with separate one-time runtime preparation.
 
+## [0.5.15] - 2026-11-30
+
+### Added
+
+- `serve --lan` (same as `--host 0.0.0.0`) and `server lan` / `server local`
+  to choose, remember, and apply whether this machine's background server is
+  reachable from the LAN. Automatic server starts keep the saved bind host.
+- `server restart` restarts the background server with the current settings,
+  for use after updating Attacca. `server status` (and `server show`) report
+  the bind host, the running server's pid and version, the installed version,
+  and a hint when the running server is older.
+- Create an account while login is off with Settings, or
+  `POST /v1/auth/local-accounts`. The first account becomes the server owner
+  and can turn on login in the same step. Later accounts are administrators
+  with access to every workspace. `GET /v1/auth/status` reports
+  `local_account_creation`.
+- A per-start setup token and link (`/app?setup_token=…`) for first-run setup
+  and account creation from another device. The token is saved owner-only
+  beside the database.
+- `serve --allow-host NAME`, `ATTACCA_ALLOWED_HOSTS`, and `allowed_hosts` in
+  the machine config accept named hosts for login-free and setup requests.
+- The server writes `server.pid` beside the database while it runs.
+
+### Changed
+
+- Login-free and setup requests accept any IP-literal `Host` and port, plus
+  `localhost`. Docker and devcontainer published ports and port forwarding
+  now work. Arbitrary host names are still rejected.
+- Servers without a chosen access mode (older databases, or accounts created
+  with `/v1/auth/bootstrap` while login stays off) now apply the same
+  browser checks as login-free local mode (static pages and plugin
+  downloads excepted). A tool that reaches such a server by host name needs
+  `--allow-host NAME`; behind a TLS-terminating proxy that sends
+  `X-Forwarded-Proto: https`, an `https` browser `Origin` for that name is
+  accepted.
+- Loopback setup authority counts only direct local requests: a request that
+  addresses a non-loopback `Host` or carries proxy forwarding headers needs
+  the setup token. Before setup the token opens only the setup routes.
+- Turning on login after adding accounts in login-free mode gives the owner
+  and every administrator membership in each workspace, so their AI client
+  keys keep working. Membership grants made by account creation and by this
+  step are recorded as ledger events.
+- A background server's `server.log` is owner-only and names the setup-token
+  file instead of printing the token. `server lan`, `server restart` and
+  `server status` print the setup link only in first-run or login-free mode.
+- In the Room on phones and tablets, Return inserts a new line (the Send
+  button sends), the message options panel scrolls, and the chat fits short
+  landscape screens. The open Room checks for new messages with a one-message
+  probe before downloading the newest page.
+- The startup output lists real `127.0.0.1` and LAN addresses instead of
+  `0.0.0.0`, notes when it runs inside a container, and tells you how to
+  turn on login protection when it is reachable without login.
+
+### Fixed
+
+- Starting a server on an occupied port prints which Attacca server is
+  running there and how to switch it (with that server's database and
+  port), instead of a traceback.
+- `server lan|local|restart --port P` with a busy port refuses before
+  stopping the running server.
+- `server restart` keeps the `--allow-host` names the running server was
+  started with.
+- Username and workspace-ID `pattern` attributes are valid under the
+  browser's Unicode-sets regex mode.
+
 ## [0.5.14] - 2026-09-27
 
 ### Added

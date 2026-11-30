@@ -1,6 +1,6 @@
 {
   "name": "attacca",
-  "version": "0.5.14+codex.20261006020937",
+  "version": "0.5.15+codex.20261130000000",
   "description": "Shared project memory and workspace continuity across AI coding tools.",
   "author": {
     "name": "Attacca"

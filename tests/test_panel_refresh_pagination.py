@@ -131,14 +131,18 @@ class PanelRefreshPaginationTests(unittest.TestCase):
                       self.source)
         self.assertIn('data-action="${kind}-older"', self.source)
         self.assertIn('data-action="${kind}-newer"', self.source)
-        self.assertIn("messages returned by full-history query", self.source)
         self.assertIn("raw events returned", self.source)
         self.assertRegex(
             self.source,
-            r"\.room-feed, \.history-feed \{[^}]*min-height: clamp\(520px, 64vh, 760px\);"
+            r"\.history-feed \{[^}]*min-height: clamp\(520px, 64vh, 760px\);"
             r"[^}]*max-height: min\(78vh, 940px\);",
         )
         self.assertIn("min-height: 56vh; max-height: 72vh", self.source)
+        # The room is a chat: it starts with the newest server page and
+        # loads older pages on demand instead of offering page buttons.
+        self.assertIn("function roomHistoryPath(offset = 0)", self.source)
+        self.assertIn("roomHistoryPath(roomOlderOffset(chat))", self.source)
+        self.assertIn('data-action="room-load-older"', self.source)
 
     def test_conversation_and_filter_changes_intentionally_reset_the_page(self) -> None:
         conversation_handler = re.search(
@@ -155,8 +159,11 @@ class PanelRefreshPaginationTests(unittest.TestCase):
         self.assertIn(
             '"activity-search": ["activityFilter", "activity", true]',
             self.source)
-        self.assertIn(
-            '"room-search": ["roomFilter", "room", true]', self.source)
+        # The room search box has its own debounced path that resets the
+        # chat window and queries the complete conversation on the server.
+        self.assertIn('if (event.target.id === "room-search") {', self.source)
+        self.assertIn("queueRoomSearch(event.target.value)", self.source)
+        self.assertIn("}, ROOM_SEARCH_DEBOUNCE_MS);", self.source)
         self.assertIn('invalidatePagedView(view, { feed })', self.source)
         self.assertIn(
             'refreshPagedView(view, { feedTransition: feed ? view : null })',

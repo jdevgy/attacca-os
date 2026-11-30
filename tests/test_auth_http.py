@@ -185,7 +185,9 @@ class AuthHttpTestCase(unittest.TestCase):
         headers = self.session_headers(bootstrap)
         self.assertTrue(self.request("GET", "/v1/auth/status", headers=headers)
                         ["body"]["authenticated"])
-        logout = self.request("POST", "/v1/auth/logout", headers=headers)
+        # Login is not enforced here, so the browser boundary applies and
+        # writes are JSON (the panel sends {}).
+        logout = self.request("POST", "/v1/auth/logout", {}, headers=headers)
         self.assertEqual(logout["status"], 200)
         self.assertTrue(all("Max-Age=0" in line for line in
                             logout["headers"].get_all("Set-Cookie")))

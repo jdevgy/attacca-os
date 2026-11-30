@@ -4,10 +4,27 @@ Local access is not authentication. These checks prevent a web page on another
 origin from using a local server through CSRF or DNS rebinding. They do not
 distinguish users or programs already able to connect to the trusted machine.
 Forwarded headers are deliberately never a source of local authority.
+
+DNS rebinding needs an attacker-controlled host *name*, so a Host header that
+is an IP literal (any port) cannot be a rebinding attack; neither can the
+exact name ``localhost``, which browsers never resolve through DNS. Any other
+host name must be explicitly allowed by the operator (``serve --allow-host``).
+
+First-run authority (setup and account creation) comes from a direct local
+request or the server's setup token. A request only counts as direct and
+local when its TCP peer is loopback, its Host names a loopback address, and
+it carries no proxy forwarding headers: a same-machine forwarder or reverse
+proxy (socat, ``ssh -L 0.0.0.0:...``, Caddy) would otherwise give every
+remote visitor loopback rights.
 """
 
+import hmac
 import ipaddress
 import urllib.parse
+
+SETUP_TOKEN_HEADER = "X-Attacca-Setup-Token"
+FORWARDING_HEADERS = ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host",
+                      "X-Forwarded-Proto", "X-Real-IP")
 
 
 class LocalAccessError(ValueError):
@@ -34,9 +51,81 @@ def network_exposed(server_address):
     return not is_loopback_address(server_address[0])
 
 
+def setup_token_valid(handler):
+    """Whether the request carries this server process's setup token.
+
+    The token is generated per server process, written 0600 beside the
+    database and printed only in the startup banner, so presenting it proves
+    access to the server machine's console or files (like a loopback peer).
+    """
+    expected = getattr(getattr(handler, "server", None), "setup_token", None)
+    if not isinstance(expected, str) or len(expected) < 16:
+        return False
+    try:
+        values = handler.headers.get_all(SETUP_TOKEN_HEADER) or []
+    except AttributeError:
+        return False
+    if len(values) != 1 or not isinstance(values[0], str):
+        return False
+    return hmac.compare_digest(values[0].strip().encode("utf-8"),
+                               expected.encode("utf-8"))
+
+
+def _loopback_host_header(handler):
+    try:
+        values = handler.headers.get_all("Host") or []
+    except AttributeError:
+        return False
+    if len(values) != 1 or not isinstance(values[0], str):
+        return False
+    try:
+        name, _ = _authority(values[0])
+    except LocalAccessError:
+        return False
+    return name == "localhost" or is_loopback_address(name.strip("[]"))
+
+
+def direct_loopback_request(handler):
+    """A request sent on this machine straight to the server.
+
+    The TCP peer must be loopback, the browser (or tool) must have addressed
+    a loopback Host, and no proxy forwarding header may be present. A LAN
+    browser reaching a loopback-bound server through a same-machine
+    forwarder or reverse proxy addresses the LAN IP or a host name instead,
+    so it needs the setup token like any other remote device.
+    """
+    try:
+        if not is_loopback_address(handler.client_address[0]):
+            return False
+        if any(handler.headers.get_all(name) for name in FORWARDING_HEADERS):
+            return False
+    except (AttributeError, IndexError, TypeError):
+        return False
+    return _loopback_host_header(handler)
+
+
 def setup_allowed(handler):
-    """First-run authority comes from the actual TCP peer, not HTTP headers."""
-    return is_loopback_address(handler.client_address[0])
+    """First-run authority: a direct loopback request or the setup token.
+
+    HTTP forwarding headers never grant this authority; their presence
+    withdraws the loopback path.
+    """
+    return direct_loopback_request(handler) or setup_token_valid(handler)
+
+
+def normalize_allowed_hosts(values):
+    """Lower-case, validated host names from --allow-host/env/config."""
+    hosts = []
+    for value in values or ():
+        for item in str(value or "").split(","):
+            name = item.strip().lower().rstrip(".")
+            if not name:
+                continue
+            if any(char.isspace() or char in "\\/@?#%,:[]" for char in name):
+                continue
+            if name not in hosts:
+                hosts.append(name)
+    return tuple(hosts)
 
 
 def _one_header(headers, name, required=False):
@@ -78,34 +167,49 @@ def _authority(value):
     return host.lower(), 80 if port is None else port
 
 
-def validate_request(handler, require_loopback=False):
+def validate_request(handler, require_loopback=False, allow_setup_token=True):
     """Validate Host, browser origin and first-run scope; never authenticate.
 
     Call for pending/local-mode routes and first-owner bootstrap. Protected
     deployments retain their session/token checks and configured proxy use.
-    Login-free access through a remote bind uses the actual destination IP,
-    not an arbitrary DNS name. A local SSH tunnel can initialize a remote
-    installation without exposing first-owner setup to other network users.
+
+    Host: an IP literal (any port) is accepted because DNS rebinding needs an
+    attacker-controlled name; this keeps Docker/devcontainer published ports,
+    NAT and port forwarding working. ``localhost`` is accepted on any port
+    and socket (local port forwarding, Docker's published ports): browsers
+    resolve it to this machine without DNS. Any other name must be in the
+    operator's allow-list (``serve --allow-host``).
+
+    First-run scope (``require_loopback``) needs a direct loopback request
+    (a browser on the server or through an SSH tunnel), or, when
+    ``allow_setup_token`` is true, the server's per-process setup token in
+    the X-Attacca-Setup-Token header.
     """
-    if require_loopback and not setup_allowed(handler):
+    if require_loopback and not (
+            setup_allowed(handler) if allow_setup_token
+            else direct_loopback_request(handler)):
         raise LocalAccessError(
-            "local_setup_only: open setup on the server's localhost or through a local tunnel")
+            "local_setup_only: open setup on the server's localhost, through a local"
+            " tunnel, or with the setup link printed when the server started")
 
     host = _one_header(handler.headers, "Host", required=True)
     host_name, host_port = _authority(host)
     try:
         destination = handler.connection.getsockname()
         destination_ip = _ip_address(destination[0])
-        destination_port = int(destination[1])
+        int(destination[1])
     except (AttributeError, IndexError, TypeError, ValueError, OSError):
         raise LocalAccessError("local_access_denied: socket destination is unavailable") from None
-    if destination_ip is None or host_port != destination_port:
-        raise LocalAccessError("local_access_denied: Host must match the server's address and port")
-    host_ip = _ip_address(host_name)
-    localhost = host_name == "localhost" and destination_ip.is_loopback
-    if not localhost and host_ip != destination_ip:
+    if destination_ip is None:
+        raise LocalAccessError("local_access_denied: socket destination is unavailable")
+    host_ip = _ip_address(host_name.strip("[]"))
+    localhost = host_name == "localhost"
+    allowed = normalize_allowed_hosts(
+        getattr(getattr(handler, "server", None), "allowed_hosts", None) or ())
+    if host_ip is None and not localhost and host_name.rstrip(".") not in allowed:
         raise LocalAccessError(
-            "local_access_denied: use localhost or the server's actual IP address")
+            "local_access_denied: use localhost or the server's IP address, or"
+            " restart with --allow-host %s to allow this host name" % host_name)
 
     fetch_site = _one_header(handler.headers, "Sec-Fetch-Site")
     if fetch_site and fetch_site.lower() not in ("same-origin", "same-site", "none"):
@@ -116,10 +220,22 @@ def validate_request(handler, require_loopback=False):
             parsed = urllib.parse.urlsplit(origin)
         except ValueError:
             raise LocalAccessError("local_access_denied: invalid browser Origin") from None
-        if parsed.scheme != "http" or not parsed.netloc or parsed.path \
-                or parsed.query or parsed.fragment:
+        # A TLS-terminating reverse proxy (X-Forwarded-Proto: https) serves
+        # the page over https; the Host check above still decides which names
+        # are acceptable, so only the Origin's scheme and default port differ.
+        proxied_tls = (_one_header(handler.headers, "X-Forwarded-Proto") or "") \
+            .strip().lower() == "https"
+        if parsed.scheme not in (("http", "https") if proxied_tls else ("http",)) \
+                or not parsed.netloc or parsed.path or parsed.query or parsed.fragment:
             raise LocalAccessError("local_access_denied: browser Origin must match this HTTP server")
-        if _authority(parsed.netloc) != (host_name, host_port):
+        origin_name, origin_port = _authority(parsed.netloc)
+        if parsed.scheme == "https":
+            explicit = parsed.netloc.rsplit("]", 1)[-1]
+            host_explicit = host.rsplit("]", 1)[-1]
+            if origin_name != host_name or (
+                    ":" in explicit and ":" in host_explicit and origin_port != host_port):
+                raise LocalAccessError("local_access_denied: browser Origin must match Host")
+        elif (origin_name, origin_port) != (host_name, host_port):
             raise LocalAccessError("local_access_denied: browser Origin must match Host")
 
     if handler.command in ("POST", "PUT", "PATCH", "DELETE"):

@@ -20,7 +20,9 @@ python3 attacca.py serve --host 127.0.0.1 --port 4173
 Leave that terminal running. Open **http://127.0.0.1:4173/** — the console,
 not a landing page — and choose **local use without login** or **protect with
 login**. Use login protection for network access; complete first-run setup
-locally or through an SSH tunnel. Your choice persists across restarts.
+locally, through an SSH tunnel, or from another device with the setup link the
+server prints (see [Host on your LAN](#host-on-your-lan)). Your choice persists
+across restarts.
 
 **2. Install the coding-tool plugin**
 
@@ -119,6 +121,96 @@ to sync those writes before retiring it.
 Use `127.0.0.1` when client and server run in the same machine/container. From
 elsewhere, use stable DNS or the Docker host's published port — not a container's
 changing private IP.
+
+### Host on your LAN
+
+By default the server listens on `127.0.0.1` only: just this computer can open
+it. To reach it from a phone or another computer on your network:
+
+```bash
+python3 attacca.py serve --lan --port 4173      # same as --host 0.0.0.0
+```
+
+If Attacca already runs in the background (coding-tool hooks start it
+automatically), switch that server instead; the choice is remembered, so later
+automatic starts and restarts keep it:
+
+```bash
+python3 attacca.py server lan      # listen on every interface, restart
+python3 attacca.py server local    # back to 127.0.0.1 only, restart
+python3 attacca.py server status   # bind host, running version, LAN URLs
+```
+
+The startup output lists the real addresses, for example
+`http://192.168.1.20:4173/app`; open that on your phone. Coding tools on the
+server's computer keep using `http://127.0.0.1:4173`.
+
+- **First-run setup or account creation from another device:** while login is
+  off (or setup is not finished), the server prints a setup link
+  `http://LAN-IP:4173/app?setup_token=…`. It is valid until the server
+  restarts and is also saved, readable only by you, in `setup-token` next to
+  the database; `server lan`, `server restart` and `server status` print the
+  link too. A background server's `server.log` names that file instead of
+  printing the token. Without the link, setup only works in a browser on the
+  server's own computer opened at `127.0.0.1` or `localhost`, or through an
+  SSH tunnel. A request that arrives through a same-machine forwarder or
+  reverse proxy (it addresses the LAN IP or a host name, or carries
+  `X-Forwarded-For`/`Forwarded`) needs the link as well.
+- **Docker or a devcontainer:** publish or forward the port
+  (`docker run -p 4173:4173 …`) and use the **host machine's** IP and port.
+  Any IP address and `localhost` are accepted in the address bar. For a host
+  name such as `mybox.local`, start with `--allow-host mybox.local`
+  (repeatable; `server restart` keeps the names the running server was
+  started with). To keep a name for every start, including automatic ones,
+  set `ATTACCA_ALLOWED_HOSTS` or `allowed_hosts` in `~/.attacca/config.json`.
+- **Other computers' AI clients:** install from the server
+  (`curl -fsSL http://LAN-IP:4173/install.sh | sh`), or point an existing
+  install at it with `attacca server set http://LAN-IP:4173`.
+- **Turn on login protection for LAN use.** Without it, anyone on the network
+  can read and change every workspace. See
+  [deployment guidance](SECURITY.md#deployment-guidance).
+
+If the port is already taken, `serve` says which Attacca server is running
+there and prints the `server lan` command to switch it.
+
+### Create an account after starting without login
+
+Open the console on the server's computer (or with the setup link above) and
+go to **Settings → Accounts → Create account**. With no accounts yet, the
+first one becomes the server owner, and you can choose to turn on login in the
+same step. If an owner already exists, the new account is an administrator
+with access to every workspace; turning on login then needs the owner's
+sign-in (`python3 attacca.py auth reset-password OWNER` if it is forgotten).
+When login is turned on, the owner and every administrator get membership in
+each workspace made while login was off, so their AI client keys keep
+working. Each grant is recorded in that workspace's activity log.
+
+The same works with `curl` on the server's computer:
+
+```bash
+curl -X POST http://127.0.0.1:4173/v1/auth/local-accounts \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"alice","password":"a-long-password","enable_login":false}'
+```
+
+Creating an account does **not** by itself require API keys or sign-in. Only
+turning on login protection makes browsers sign in and makes AI clients use a
+client key, and `/attacca:setup` or the browser approval link handles that key
+for you.
+
+### After updating Attacca
+
+After `git pull`, `install.py`, or the plugin's **Install now**, restart the
+background server so it runs the new code:
+
+```bash
+python3 attacca.py server restart
+```
+
+Your database, login setting, accounts, and saved choices such as the LAN bind
+host are kept; nothing else needs to be redone. `server status` shows a hint
+when the running server is older than the installed code. Coding-tool
+sessions load new plugin code when you start a fresh session.
 
 ## Install directly from GitHub marketplaces
 
@@ -774,8 +866,9 @@ conflicts remain visible and block dependent work instead of being overwritten.
 
 Keep the server running across reboots with anything you like, e.g.
 `nohup python3 /abs/attacca.py serve >/tmp/attacca.log 2>&1 &` or a
-systemd user unit. It binds `127.0.0.1` by default; `--host 0.0.0.0` exposes an
-HTTP listener beyond localhost. Choose login protection, authorize each client
+systemd user unit. It binds `127.0.0.1` by default; `--lan` (`--host 0.0.0.0`)
+exposes an HTTP listener beyond localhost (see [Host on your LAN](#host-on-your-lan)).
+Choose login protection, authorize each client
 installation separately, and follow [deployment guidance](SECURITY.md#deployment-guidance)
 before making it reachable from another machine.
 
@@ -1060,6 +1153,11 @@ handoff history [-n N] | event show SEQ         version and event detail
 agent register [--id X] [--role R] [--runtime RT] | agent list
 event append --type note.x --payload '{"k":"v"}' | event tail | event verify
 serve [--host H] [--port P] [--verbose]        host REST + MCP/HTTP
+serve --lan [--allow-host NAME]                listen on every interface (LAN)
+server status | show                           bind host, running/installed version
+server lan | local [--port P]                  remember LAN/local bind, restart
+server restart [--port P]                      restart background server (after updates)
+server set URL [--same-server]                 point this machine's clients at a server
 mcp                                            explicit stdio direct-DB mode (not hosted fallback)
 setup --discover | --attach ID | --create NAME  advanced/scripted workspace flags
 setup [--url U] [--stdio] [--no-instructions]  one-shot checkout setup

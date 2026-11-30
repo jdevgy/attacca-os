@@ -47,12 +47,103 @@ class LocalBoundaryUnitTests(unittest.TestCase):
             local.validate_request(handler)
 
     def test_dns_rebinding_and_malformed_hosts_fail(self):
-        for host in ("attacker.example:9876", "localhost.attacker:9876", "127.0.0.1:9877",
-                     "127.0.0.1", "127.0.0.1:", "user@127.0.0.1:9876", "127.0.0.1:9876/",
+        for host in ("attacker.example:9876", "localhost.attacker:9876", "evil.localhost:9876",
+                     "127.0.0.1:", "user@127.0.0.1:9876", "127.0.0.1:9876/",
                      "127.0.0.1:9876#x", "127.0.0.1:9876?x", "127.0.0.1:9876,evil", "127.0.0.1:9876 ",
-                     "127.0.0.1:9876\\evil", "127.0.0.2:9876", "127.0.0.1:0", "[::1]:9876"):
+                     "127.0.0.1:9876\\evil", "127.0.0.1:0", "2130706433:9876", "attacker.example"):
             with self.subTest(host=host), self.assertRaises(local.LocalAccessError):
                 local.validate_request(self.handler([("Host", host)]))
+
+    def test_ip_literal_host_on_any_port_is_accepted(self):
+        # DNS rebinding requires an attacker-controlled host *name*; a browser
+        # only sends an IP-literal Host for a page actually loaded from that
+        # IP. Docker/devcontainer published ports, NAT and port forwarding
+        # make the Host IP/port differ from the socket's own, so they are
+        # accepted. Origin, Sec-Fetch-Site and JSON-only writes still apply.
+        for host in ("127.0.0.1:9877", "127.0.0.1", "127.0.0.2:9876", "[::1]:9876",
+                     "192.168.1.20:4173", "10.0.0.5:18080"):
+            with self.subTest(host=host):
+                local.validate_request(self.handler([("Host", host)]))
+        local.validate_request(self.handler([("Host", "192.168.1.20:4173")], destination="172.17.0.2"))
+
+    def test_localhost_any_port_and_socket(self):
+        # Local port forwarding (VS Code, SSH -L) reaches a loopback socket
+        # through a different local port; Docker's published port reaches
+        # the container's own address. Browsers never resolve "localhost"
+        # through DNS, so it cannot be a rebinding name.
+        local.validate_request(self.handler([("Host", "localhost:4174")]))
+        local.validate_request(self.handler([("Host", "localhost:4174")], destination="192.0.2.10"))
+        for host in ("localhost.:4174", "evil.localhost:4174", "localhost.attacker:4174"):
+            with self.subTest(host=host), self.assertRaises(local.LocalAccessError):
+                local.validate_request(self.handler([("Host", host)], destination="192.0.2.10"))
+
+    def test_loopback_setup_authority_needs_a_direct_local_request(self):
+        # A same-machine forwarder or reverse proxy makes every remote client
+        # a loopback TCP peer; the Host it addressed and any forwarding
+        # header show that it is not a local browser.
+        for host in ("127.0.0.1:9876", "localhost:4173", "[::1]:9876", "127.0.0.2:1"):
+            with self.subTest(host=host):
+                handler = self.handler([("Host", host)])
+                self.assertTrue(local.setup_allowed(handler))
+                local.validate_request(handler, require_loopback=True)
+        for headers in ([("Host", "192.168.1.50:4173")], [("Host", "attacca.lan:4173")],
+                        [("Host", "127.0.0.1:9876"), ("X-Forwarded-For", "192.168.1.50")],
+                        [("Host", "127.0.0.1:9876"), ("Forwarded", "for=192.168.1.50")],
+                        [("Host", "127.0.0.1:9876"), ("X-Real-IP", "192.168.1.50")],
+                        [("Host", "localhost:9876"), ("X-Forwarded-Host", "attacca.lan")]):
+            with self.subTest(headers=headers):
+                handler = self.handler(headers)
+                handler.server = SimpleNamespace(allowed_hosts=("attacca.lan",), setup_token=None)
+                self.assertFalse(local.setup_allowed(handler))
+                with self.assertRaisesRegex(local.LocalAccessError, "local_setup_only"):
+                    local.validate_request(handler, require_loopback=True)
+        # The setup token still works through a proxy, unless the caller
+        # restricts the route to direct local requests.
+        token = "t" * 32
+        proxied = self.handler([("Host", "192.168.1.50:4173"), ("X-Forwarded-For", "192.168.1.9"),
+                                ("X-Attacca-Setup-Token", token)])
+        proxied.server = SimpleNamespace(setup_token=token)
+        self.assertTrue(local.setup_allowed(proxied))
+        local.validate_request(proxied, require_loopback=True)
+        with self.assertRaisesRegex(local.LocalAccessError, "local_setup_only"):
+            local.validate_request(proxied, require_loopback=True, allow_setup_token=False)
+
+    def test_allowed_host_names_are_explicit_opt_in(self):
+        handler = self.handler([("Host", "attacca.lan:4173"), ("Origin", "http://attacca.lan:4173")])
+        with self.assertRaises(local.LocalAccessError):
+            local.validate_request(handler)
+        handler.server = SimpleNamespace(allowed_hosts=("Attacca.LAN",))
+        local.validate_request(handler)
+        other = self.handler([("Host", "other.lan:4173")])
+        other.server = SimpleNamespace(allowed_hosts=("attacca.lan",))
+        with self.assertRaises(local.LocalAccessError):
+            local.validate_request(other)
+        # The allow-list never relaxes the Origin match.
+        cross = self.handler([("Host", "attacca.lan:4173"), ("Origin", "http://attacker.example")])
+        cross.server = SimpleNamespace(allowed_hosts=("attacca.lan",))
+        with self.assertRaises(local.LocalAccessError):
+            local.validate_request(cross)
+
+    def test_setup_token_grants_first_run_scope_only_when_exact(self):
+        token = "t" * 32
+        handler = self.handler([("Host", "192.0.2.10:9876"), ("X-Attacca-Setup-Token", token)],
+                               peer="192.0.2.5", destination="192.0.2.10")
+        handler.server = SimpleNamespace(setup_token=token)
+        self.assertTrue(local.setup_allowed(handler))
+        local.validate_request(handler, require_loopback=True)
+        for headers in ([("X-Attacca-Setup-Token", "wrong" * 8)], [],
+                        [("X-Attacca-Setup-Token", token), ("X-Attacca-Setup-Token", token)]):
+            bad = self.handler([("Host", "192.0.2.10:9876")] + headers,
+                               peer="192.0.2.5", destination="192.0.2.10")
+            bad.server = SimpleNamespace(setup_token=token)
+            with self.subTest(headers=headers):
+                self.assertFalse(local.setup_allowed(bad))
+                with self.assertRaisesRegex(local.LocalAccessError, "local_setup_only"):
+                    local.validate_request(bad, require_loopback=True)
+        unset = self.handler([("Host", "192.0.2.10:9876"), ("X-Attacca-Setup-Token", token)],
+                             peer="192.0.2.5", destination="192.0.2.10")
+        unset.server = SimpleNamespace(setup_token=None)
+        self.assertFalse(local.setup_allowed(unset))
 
     def test_missing_or_duplicate_host_fails(self):
         for headers in ([], [("Host", "127.0.0.1:9876"), ("Host", "127.0.0.1:9876")]):
@@ -100,10 +191,31 @@ class LocalBoundaryUnitTests(unittest.TestCase):
         with self.assertRaises(local.LocalAccessError):
             local.validate_request(handler)
 
-    def test_nonloopback_destination_requires_actual_ip_not_localhost(self):
+    def test_https_origin_only_through_a_tls_proxy_for_an_allowed_host(self):
+        def handler(origin, proto="https", host="attacca.lan"):
+            headers = [("Host", host), ("Origin", origin)]
+            if proto:
+                headers.append(("X-Forwarded-Proto", proto))
+            item = self.handler(headers)
+            item.server = SimpleNamespace(allowed_hosts=("attacca.lan",))
+            return item
+        local.validate_request(handler("https://attacca.lan"))
+        local.validate_request(handler("https://attacca.lan", host="attacca.lan:443"))
+        for origin, proto, host in (("https://attacca.lan", None, "attacca.lan"),
+                                    ("https://attacca.lan", "http", "attacca.lan"),
+                                    ("https://evil.example", "https", "attacca.lan"),
+                                    ("https://attacca.lan:8443", "https", "attacca.lan:443"),
+                                    ("https://evil.example", "https", "evil.example")):
+            with self.subTest(origin=origin, proto=proto, host=host), \
+                    self.assertRaises(local.LocalAccessError):
+                local.validate_request(handler(origin, proto, host))
+
+    def test_nonloopback_destination_accepts_ip_and_localhost_not_names(self):
         local.validate_request(self.handler([("Host", "192.0.2.10:9876")], destination="192.0.2.10"))
+        # Docker/devcontainer published port opened as http://localhost:PORT.
+        local.validate_request(self.handler([("Host", "localhost:9876")], destination="192.0.2.10"))
         with self.assertRaises(local.LocalAccessError):
-            local.validate_request(self.handler([("Host", "localhost:9876")], destination="192.0.2.10"))
+            local.validate_request(self.handler([("Host", "server.example:9876")], destination="192.0.2.10"))
 
     def test_ipv6_loopback_and_mapped_ipv4_work(self):
         for destination, peer, host in (("::1", "::1", "[::1]:9876"),

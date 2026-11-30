@@ -94,10 +94,34 @@ Related properties worth knowing:
   reachable clients are trusted: an actor name, role, or owner label is
   attribution, not proof of a person's identity. Do not treat workspace
   separation or agent naming as an access-control boundary against an untrusted
-  client in this mode.
-- First-run setup can be completed only through a loopback connection (or an
-  SSH tunnel). Choosing protected use creates the administrator and enables
-  enforcement together. A network bind recommends protection and requires an
+  client in this mode. Every server without enforced login, including older
+  databases that never chose a mode and servers whose accounts were created
+  without turning login on, applies the same browser checks (`Host`, `Origin`,
+  `Sec-Fetch-Site`, JSON-only writes) against cross-site requests and DNS
+  rebinding. Behind a TLS-terminating proxy that sends
+  `X-Forwarded-Proto: https`, an `https` `Origin` for an allowed host name is
+  accepted.
+- Accounts created while login is off receive membership in every existing
+  workspace, and turning login on from login-free mode gives the owner and
+  every active administrator membership in each workspace they have no
+  membership record for (explicit removals stay removed). Each grant is an
+  `auth.workspace_member_granted` ledger event.
+- First-run setup, and adding an account while login is off, can be
+  completed only through a loopback connection (or an SSH tunnel), or by
+  presenting the per-process setup token in the `X-Attacca-Setup-Token`
+  header. The server generates that token at each start, prints it in its
+  startup output as a setup link, and saves it with owner-only permissions in
+  `setup-token` next to the database. A server started in the background
+  writes owner-only `server.log` and names the token file there instead of
+  printing the token. Before setup the token opens only the setup routes, not
+  workspace data. Anyone who sees the link while it is valid can complete
+  setup or create an administrator. The loopback path counts only a direct
+  local request: the TCP peer is loopback, `Host` names a loopback address,
+  and no `Forwarded`/`X-Forwarded-*`/`X-Real-IP` header is present. A
+  same-machine forwarder that hides those signals (a plain TCP relay with a
+  spoofed `Host`) still makes its remote clients look local, so do not run
+  one in front of a server that has not finished setup or has login off. Choosing protected use
+  creates the administrator and enables enforcement together. A network bind recommends protection and requires an
   additional explicit acknowledgement to choose no-login use instead. This
   warning does not make no-login remote access safe.
 - Restarts and upgrades preserve an existing installation's account and
@@ -121,9 +145,12 @@ Never expose the server directly to the internet.**
 - If you need remote access, put it behind something you already trust: a
   VPN/WireGuard/Tailscale network, an SSH tunnel, or a reverse proxy that
   terminates TLS and does its own authentication and rate limiting.
-- No-login access accepts localhost or an IP-literal host, not an arbitrary
-  DNS name. Use login-protected mode for a named reverse-proxy deployment;
-  do not disable the host check to make an unprotected proxy work.
+- No-login access accepts an IP-literal `Host` on any port (published Docker
+  ports and port forwarding change the port) and `localhost`, but not an
+  arbitrary DNS name, which protects against DNS rebinding. A host name is accepted only when the operator lists it with
+  `serve --allow-host NAME`, `ATTACCA_ALLOWED_HOSTS`, or `allowed_hosts` in the
+  machine config. Browser `Origin` must still match `Host`, and writes must be
+  JSON. Use login-protected mode for a named reverse-proxy deployment.
 - Choose login protection in first-run setup, or enable it later in Control
   Panel → Settings from the server's local browser, before any second machine
   or untrusted local user can reach the server. If setting up remotely, use an
