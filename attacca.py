@@ -7670,13 +7670,18 @@ def _room_policy_payloads(conn, project_id, rows, payloads=None):
 
 
 def inbox_read(conn, project_id, actor_id, mark_read=True, limit=50,
-               actor_type="agent", detail="full"):
+               actor_type="agent", detail="full", through_seq=None):
     """Return every unread group-room message visible to this participant.
 
     Bridge participation is the visibility boundary. Mentions/replies are
     attention metadata only, and chat/directive messages without either are
     broadcasts to every participant. The raw ledger cursor still advances
     across self or bridge-hidden rows so polling cannot loop on invisible data.
+
+    ``through_seq`` bounds a marking read: the cursor never advances past it
+    and no later message is returned as acknowledged. A client that peeked
+    first passes the peek's ``scanned_through_seq`` so a message arriving
+    between its peek and its acknowledgement stays unread.
     """
     detail = _read_detail(detail)
     get_project(conn, project_id)
@@ -7748,6 +7753,15 @@ def inbox_read(conn, project_id, actor_id, mark_read=True, limit=50,
         new_cursor = page_cursor
     else:
         new_cursor = scan_cursor
+    if through_seq is not None:
+        bound = max(cursor, int(through_seq))
+        if new_cursor > bound:
+            new_cursor = bound
+            kept = [message for message in messages
+                    if int(message.get("seq") or 0) <= bound]
+            if len(kept) < len(messages) or unread_total > len(kept):
+                may_have_more = True
+            messages = kept
     if mark_read and new_cursor > cursor:
         with write_tx(conn):
             conn.execute(
@@ -18698,11 +18712,19 @@ def _r_inbox_get(h, m, q):
         # a registered actor resolves as actor_type=agent and retains that
         # actor's normal inbox semantics.
         mark_read = False
+    through_seq = q.get("through_seq")
+    if through_seq is not None:
+        try:
+            through_seq = int(through_seq)
+        except (TypeError, ValueError):
+            raise AttaccaError("through_seq must be a non-negative integer")
+        if through_seq < 0:
+            raise AttaccaError("through_seq must be a non-negative integer")
     h._reply_json(200, inbox_read(
         h._conn(), m.group(1), actor, mark_read=mark_read,
         limit=min(int(q.get("limit") or PANEL_COLLECTION_LIMIT),
                   PANEL_COLLECTION_LIMIT), actor_type=atype,
-        detail=_tool_detail(q)))
+        detail=_tool_detail(q), through_seq=through_seq))
 
 
 def _r_message_dispose(h, m, q):
@@ -22071,18 +22093,28 @@ def ensure_watcher_cron(root_path, url=None, actor=None, runtime=None,
 
 
 def watcher_command(action, root_path=None, url=None, actor=None,
-                    runtime=None, timeout=10):
+                    runtime=None, timeout=10, quarantine=None):
     """Control the machine-global idle watcher through the bundled hook."""
     hook = Path(script_path()).resolve().parent / "hooks" / "session_start.py"
     if not hook.is_file():
         raise AttaccaError("background watcher hook is missing: %s" % hook)
     flag = {"start": "--watcher-ensure", "upgrade": "--watcher-upgrade",
-            "status": "--watcher-status",
-            "stop": "--watcher-stop"}.get(action)
+            "status": "--watcher-status", "stop": "--watcher-stop",
+            "quarantine": "--watcher-quarantine"}.get(action)
     if not flag:
         raise AttaccaError(
-            "watch action must be start, upgrade, status, or stop")
+            "watch action must be start, upgrade, status, stop, or "
+            "quarantine")
     command = [sys.executable, str(hook), flag]
+    if action == "quarantine":
+        quarantine = quarantine or {}
+        if quarantine.get("replay"):
+            command.append("--quarantine-replay")
+        if quarantine.get("as_principal"):
+            command.extend(["--quarantine-as", str(quarantine["as_principal"])])
+        if quarantine.get("subscription"):
+            command.extend(["--quarantine-subscription",
+                            str(quarantine["subscription"])])
     if root_path:
         command.extend(["--cwd", str(Path(root_path).resolve())])
     runtime = str(runtime or "").strip().lower()
@@ -28310,6 +28342,18 @@ def build_parser():
         "upgrade", help="restart stale watcher code from a saved linked checkout")
     wsub.add_parser("status", help="show daemon, subscriptions, cadence and queue")
     wsub.add_parser("stop", help="stop this machine's watcher daemon")
+    pq = wsub.add_parser(
+        "quarantine",
+        help="review (or explicitly replay) offline writes parked when the "
+             "authenticated human principal changed")
+    pq.add_argument("--replay", action="store_true",
+                    help="re-queue the reviewed unsent writes as the "
+                         "currently authenticated principal")
+    pq.add_argument("--as", dest="as_principal", default=None,
+                    help="the current principal the writes will be recorded "
+                         "as (required with --replay)")
+    pq.add_argument("--subscription", default=None,
+                    help="watcher subscription key prefix")
 
     p = sub.add_parser(
         "server", help="show, switch, restart or LAN-enable this machine's "
@@ -28697,7 +28741,13 @@ def _cli_main(argv=None, setup_stack=None, recovery=None):
             "start" if watch_cmd == "start" else watch_cmd,
             root_path=os.getcwd() if watch_cmd == "start" else None,
             url=getattr(args, "url", None),
-            actor=args.actor or os.environ.get(ENV_ACTOR), runtime=runtime)
+            actor=args.actor or os.environ.get(ENV_ACTOR), runtime=runtime,
+            timeout=60 if watch_cmd == "quarantine" else 10,
+            quarantine={
+                "replay": getattr(args, "replay", False),
+                "as_principal": getattr(args, "as_principal", None),
+                "subscription": getattr(args, "subscription", None),
+            } if watch_cmd == "quarantine" else None)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0 if result.get("ok", True) else 2
 
@@ -29575,6 +29625,19 @@ def _cli_main(argv=None, setup_stack=None, recovery=None):
                   % action)
             if watcher_result.get("log"):
                 print("  log: %s" % watcher_result["log"])
+            prune = watcher_result.get("subscription_prune") or {}
+            for row in (prune.get("pruned") or []) + \
+                    (prune.get("deduplicated") or []):
+                print("  removed watcher subscription %s (%s)" % (
+                    str(row.get("key"))[:12], row.get("reason")))
+            for row in prune.get("retained") or []:
+                print("  kept watcher subscription %s: %s" % (
+                    str(row.get("key"))[:12], row.get("detail")))
+            refreshed = (watcher_result.get("identity_refresh") or {}).get(
+                "keys") or []
+            if refreshed:
+                print("  re-verifying %d watcher subscription(s) with the "
+                      "current credential" % len(refreshed))
         elif watcher_error:
             print("! autonomous watcher could not start: %s" % watcher_error,
                   file=sys.stderr)

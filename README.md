@@ -763,7 +763,31 @@ the handover. Unsupported or mismatched processes are left alone and reported;
 Claude Monitor replacement remains a host-managed operation. Healthy checks
 do not launch another receiver, and unchanged failures are not repeated.
 
-`attacca watch status` shows watcher and subscription diagnostics. A local
+`attacca watch status` shows watcher and subscription diagnostics. `watch
+start` (also run by setup) keeps one subscription per checkout, workspace and
+AI actor: it reuses an existing registration, removes duplicates and
+registrations whose root does not itself resolve to the subscribed workspace
+(for example the parent folder of a linked checkout), and logs each removal.
+A registration whose offline outbox still holds unsent writes is kept until
+they are delivered. It also makes subscriptions waiting for authentication
+retry with the current credential at once.
+
+When the hosted server starts authenticating this client as a different human
+for the same server, workspace and AI actor (for example after login
+protection is enabled), the watcher rebuilds the verified mirror for the new
+principal and keeps a private copy of the previous one. Offline writes queued
+as the previous human are never replayed under the new one automatically:
+they stay on disk, `watch status` lists them under `quarantined_outboxes`,
+and `attacca watch quarantine` reviews them. `attacca watch quarantine
+--replay --as <current principal>` re-queues the reviewed unsent writes, in
+order, as the current principal.
+
+A sync response the host did answer but that cannot be used (too large, not
+JSON, schema-invalid, or an HTTP error) is reported with its exact reason and
+retried on a bounded back-off; only a failure to reach the host is reported as
+the endpoint being unavailable. A slow reply is reported as a timeout.
+
+A local
 `.attacca/mirror/ROOM.md` is a read-only projection, not a second inbox: stale
 projection content or an old file timestamp alone cannot prove that no new
 mail exists. Mirror freshness and delivered-message receipts are distinct

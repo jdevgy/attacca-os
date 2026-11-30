@@ -34,9 +34,28 @@ Git tags in this repository, so versions are dated by their bump commit.
   message quoting them no longer fails with "persona must be a distinct name";
   an explicit mention naming them is an unknown mention. Registration still
   refuses those names.
+- Recover watcher subscriptions after login protection changes the
+  authenticated human for the same server, workspace and AI actor: rebuild the
+  verified mirror for the new principal, back up the previous one, and
+  quarantine (never silently replay) writes queued as the previous human.
+  Setup, `watch start` and a hot-loaded credential retry this at once.
+- Complete the first sync of large workspaces: the watcher read the identity
+  snapshot with a one-second per-read timeout, so a snapshot that took longer
+  to start never arrived. Slow replies are now reported as timeouts and
+  answered-but-unusable responses as reachable-host failures with a bounded
+  back-off, never as an unavailable endpoint.
+- Keep one watcher subscription per checkout, workspace and AI actor. A linked
+  checkout below a Git top level now uses its own folder as root; `watch
+  start`, setup and daemon start prune stale-root and duplicate registrations
+  (never one whose outbox still holds writes) and log each removal.
+- Bound the watcher's inbox acknowledgement to what it peeked, and stage any
+  message an older server acknowledged, so a message arriving between the
+  peek and the acknowledgement is no longer skipped.
 
 ### Added
 
+- `attacca watch quarantine` to review, and explicitly replay as the current
+  principal, offline writes parked by a human-principal change.
 - A runtime-only source installer for GitHub marketplace users. It prepares
   stable hook and monitor files without changing coding-tool registrations.
 - Verified direct GitHub marketplace installation commands for Codex and

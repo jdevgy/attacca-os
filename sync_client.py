@@ -30,6 +30,13 @@ except (ImportError, ValueError):  # Direct module loading in isolated tests.
 
 
 DEFAULT_TIMEOUT_SECONDS = 10
+# Snapshot and pull replies can be tens of megabytes that the host must build
+# before the first byte; their per-read timeout is longer than a push's.
+DEFAULT_READ_TIMEOUT_SECONDS = 30
+# Establishing the connection never waits longer than this, even when the
+# reply itself is allowed a longer per-read timeout: an unreachable host must
+# not stall the single-threaded watcher for the full read budget.
+MAX_CONNECT_TIMEOUT_SECONDS = 10
 MAX_ERROR_BODY_BYTES = 64 * 1024
 MAX_TOKEN_BYTES = 16 * 1024
 MAX_RECEIPT_LOOKUP_IDS = 100
@@ -193,10 +200,12 @@ def annotate_transport_failure(error, phase):
 class TransportPhaseTracker:
     """Mutable record of the phase one HTTP attempt has reached."""
 
-    __slots__ = ("phase",)
+    __slots__ = ("phase", "read_timeout")
 
     def __init__(self):
         self.phase = "connect"
+        # Optional per-read timeout applied once the socket is connected.
+        self.read_timeout = None
 
 
 def _tracking_connection_class(base, tracker):
@@ -204,6 +213,9 @@ def _tracking_connection_class(base, tracker):
         def connect(self):
             tracker.phase = "connect"
             base.connect(self)
+            if tracker.read_timeout is not None \
+                    and getattr(self, "sock", None) is not None:
+                self.sock.settimeout(tracker.read_timeout)
             # The socket is established; anything that fails from here until
             # the reply is requested happened while writing the request.
             tracker.phase = "send"
@@ -279,9 +291,12 @@ class PhaseTrackingOpener:
         self._tracker().phase = "connect"
         return self
 
-    def open(self, request, timeout=None):
+    def open(self, request, timeout=None, read_timeout=None):
+        """Open ``request``; ``timeout`` bounds the connect (and, without
+        ``read_timeout``, every later socket operation too)."""
         tracker = self._tracker()
         tracker.phase = "connect"
+        tracker.read_timeout = read_timeout
         try:
             return self._opener.open(request, timeout=timeout)
         except HTTPError:
@@ -290,6 +305,8 @@ class PhaseTrackingOpener:
         except Exception as error:
             annotate_transport_failure(error, tracker.phase)
             raise
+        finally:
+            tracker.read_timeout = None
 
 
 class UrllibJsonTransport:
@@ -305,12 +322,41 @@ class UrllibJsonTransport:
     def request(self, method, url, *, headers, body, timeout,
                 max_response_bytes):
         request = Request(url, data=body, headers=dict(headers), method=method)
+        limit = int(max_response_bytes)
+        connect_timeout, read_timeout = timeout, None
         try:
-            with self._opener.open(request, timeout=timeout) as response:
-                raw = response.read(int(max_response_bytes) + 1)
-                if len(raw) > int(max_response_bytes):
+            if timeout is not None and \
+                    float(timeout) > MAX_CONNECT_TIMEOUT_SECONDS:
+                connect_timeout = MAX_CONNECT_TIMEOUT_SECONDS
+                read_timeout = float(timeout)
+        except (TypeError, ValueError):
+            connect_timeout, read_timeout = timeout, None
+        try:
+            with self._opener.open(request, timeout=connect_timeout,
+                                   read_timeout=read_timeout) as response:
+                declared = _declared_content_length(response.headers)
+                if declared is not None and declared > limit:
+                    # The host answered; its declared body cannot fit.  This is
+                    # a reachable-host sync failure, never an outage.
                     raise SyncResponseError(
-                        "sync response exceeded its bounded size")
+                        "sync response declares %d bytes, above its %d-byte "
+                        "bound" % (declared, limit),
+                        http_status=int(response.status),
+                        protocol_code="envelope_too_large")
+                raw = response.read(limit + 1)
+                if len(raw) > limit:
+                    raise SyncResponseError(
+                        "sync response exceeded its %d-byte bound" % limit,
+                        http_status=int(response.status),
+                        protocol_code="envelope_too_large")
+                if declared is not None and len(raw) < declared:
+                    # http.client returns a short read instead of raising
+                    # when the peer closes early; never parse a fragment.
+                    raise SyncTransportError(
+                        "Attacca sync response was interrupted after the "
+                        "request was sent (received %d of %d bytes)" % (
+                            len(raw), declared),
+                        phase="response", classification=AMBIGUOUS)
                 return JsonHttpResponse(
                     status=int(response.status),
                     headers={key.lower(): value
@@ -329,12 +375,88 @@ class UrllibJsonTransport:
                                            else [])},
                 body=raw,
             )
-        except (URLError, socket.timeout, TimeoutError, OSError) as error:
+        except SyncTransportError:
+            raise
+        except (URLError, socket.timeout, TimeoutError, OSError,
+                http.client.HTTPException) as error:
             phase = getattr(error, PHASE_ATTRIBUTE, None) or self._opener.phase
             raise SyncTransportError(
-                "Attacca sync endpoint is unavailable", phase=phase,
+                describe_transport_failure(
+                    error, phase, connect_timeout
+                    if str(phase or "connect") == "connect" else timeout),
+                phase=phase,
                 classification=classify_transport_failure(
                     error, phase)) from error
+
+
+def _declared_content_length(headers):
+    try:
+        value = headers.get("Content-Length") if headers is not None else None
+        if value is None:
+            return None
+        value = int(str(value).strip())
+        return value if value >= 0 else None
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _is_timeout(error):
+    for item in _iter_causes(error):
+        if isinstance(item, (socket.timeout, TimeoutError)):
+            return True
+        if isinstance(item, OSError) and getattr(item, "errno", None) == \
+                errno.ETIMEDOUT:
+            return True
+    return False
+
+
+def describe_transport_failure(error, phase=None, timeout=None):
+    """Return one honest, secret-free sentence for a failed HTTP attempt.
+
+    Only a failure that happened before the request could reach the host is
+    reported as the endpoint being unavailable.  Once the connection was
+    accepted and the request sent, a slow or interrupted reply means the host
+    was reachable: calling that an outage hid the real cause (for example a
+    large snapshot that took longer than the per-read timeout to start).
+    """
+    phase = str(phase or "").strip().lower()
+    seconds = ""
+    try:
+        if timeout is not None:
+            seconds = " after %gs" % float(timeout)
+    except (TypeError, ValueError):
+        seconds = ""
+    if phase == "response":
+        if _is_timeout(error):
+            return ("Attacca sync response timed out%s: the host accepted the "
+                    "connection and request but its reply did not arrive in "
+                    "time" % seconds)
+        return ("Attacca sync response was interrupted after the request was "
+                "sent (%s)" % type(error).__name__)
+    if phase == "send":
+        if _is_timeout(error):
+            return ("Attacca sync request timed out%s while it was being "
+                    "sent" % seconds)
+        return ("Attacca sync request was interrupted while it was being "
+                "sent (%s)" % type(error).__name__)
+    reason = None
+    if _is_timeout(error):
+        reason = "connect timed out%s" % seconds
+    else:
+        for item in _iter_causes(error):
+            if isinstance(item, ConnectionRefusedError):
+                reason = "connection refused"
+            elif isinstance(item, socket.gaierror):
+                reason = "host name could not be resolved"
+            if reason:
+                break
+    if reason is None:
+        code = next((getattr(item, "errno", None) for item in
+                     _iter_causes(error)
+                     if isinstance(getattr(item, "errno", None), int)), None)
+        reason = errno.errorcode.get(code) if isinstance(code, int) else None
+        reason = reason or type(error).__name__
+    return "Attacca sync endpoint is unavailable (%s)" % reason
 
 
 class AuthenticatedSyncHttpClient:
@@ -343,6 +465,7 @@ class AuthenticatedSyncHttpClient:
     def __init__(self, server_url, project_id, scope, visibility_fingerprint,
                  client_id, device_id, token_loader, *, transport=None,
                  timeout_seconds=DEFAULT_TIMEOUT_SECONDS,
+                 read_timeout_seconds=DEFAULT_READ_TIMEOUT_SECONDS,
                  client_instance_id=None,
                  compatibility_optional_auth=False,
                  projection_capabilities=None):
@@ -373,6 +496,10 @@ class AuthenticatedSyncHttpClient:
         self.timeout_seconds = float(timeout_seconds)
         if not 0 < self.timeout_seconds <= 120:
             raise SyncClientError("timeout_seconds must be in (0, 120]")
+        self.read_timeout_seconds = max(
+            self.timeout_seconds, float(read_timeout_seconds))
+        if not 0 < self.read_timeout_seconds <= 120:
+            raise SyncClientError("read_timeout_seconds must be in (0, 120]")
         self._compatibility_optional_auth = False
         self._compatibility_probe_allowed = bool(
             compatibility_optional_auth)
@@ -468,7 +595,7 @@ class AuthenticatedSyncHttpClient:
         self._compatibility_optional_auth = True
 
     def _request(self, method, path, *, query=None, envelope=None,
-                 max_response_bytes):
+                 max_response_bytes, timeout=None):
         url = self.route_base + path
         if query:
             url += "?" + urlencode(query)
@@ -483,7 +610,7 @@ class AuthenticatedSyncHttpClient:
             headers["Content-Type"] = "application/json"
         response = self._transport.request(
             method, url, headers=headers, body=body,
-            timeout=self.timeout_seconds,
+            timeout=timeout or self.timeout_seconds,
             max_response_bytes=max_response_bytes)
         if not isinstance(response, JsonHttpResponse):
             raise SyncResponseError(
@@ -559,7 +686,8 @@ class AuthenticatedSyncHttpClient:
             "GET", "/snapshot",
             query=protocol.projection_capabilities_query(
                 self.projection_capabilities),
-            max_response_bytes=protocol.MAX_SNAPSHOT_BYTES)
+            max_response_bytes=protocol.MAX_SNAPSHOT_BYTES,
+            timeout=self.read_timeout_seconds)
         try:
             checked = protocol.validate_snapshot(value)
             protocol.validate_projection_for_capabilities(
@@ -616,7 +744,8 @@ class AuthenticatedSyncHttpClient:
             } | protocol.projection_capabilities_query(
                 self.projection_capabilities)
             | protocol.projection_subset_query(subset),
-            max_response_bytes=protocol.MAX_PULL_BYTES)
+            max_response_bytes=protocol.MAX_PULL_BYTES,
+            timeout=self.read_timeout_seconds)
         try:
             checked = protocol.validate_pull_result(value)
             if checked["status"] == "ok":
@@ -728,7 +857,9 @@ class AuthenticatedSyncHttpClient:
 
 
 __all__ = [
-    "DEFAULT_TIMEOUT_SECONDS", "MAX_TOKEN_BYTES", "MAX_RECEIPT_LOOKUP_IDS",
+    "DEFAULT_TIMEOUT_SECONDS", "DEFAULT_READ_TIMEOUT_SECONDS",
+    "MAX_CONNECT_TIMEOUT_SECONDS",
+    "MAX_TOKEN_BYTES", "MAX_RECEIPT_LOOKUP_IDS",
     "TRANSPORT_PHASES", "UNDELIVERED", "AMBIGUOUS", "PHASE_ATTRIBUTE",
     "CLASSIFICATION_ATTRIBUTE", "SyncClientError",
     "SyncAuthenticationError", "SyncTransportError", "SyncResponseError",
@@ -737,5 +868,6 @@ __all__ = [
     "SyncVisibilityChangedError", "JsonHttpResponse", "UrllibJsonTransport",
     "TransportPhaseTracker", "PhaseTrackingOpener",
     "classify_transport_failure", "annotate_transport_failure",
-    "proves_request_undelivered", "AuthenticatedSyncHttpClient",
+    "proves_request_undelivered", "describe_transport_failure",
+    "AuthenticatedSyncHttpClient",
 ]

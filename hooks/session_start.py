@@ -68,6 +68,21 @@ WATCHER_FULL_SYNC_SAFETY_SECONDS = 10 * 60
 CONFIGURED_AI_ROLES = {"director", "advisor", "worker"}
 UPDATE_CHOICES = {"install", "later", "skip"}
 AUXILIARY_HTTP_TIMEOUT_SECONDS = 1
+# The identity snapshot is the one large hosted response the watcher reads.
+# Its server generation alone can exceed one second for a ~10 MB workspace, so
+# the tiny auxiliary per-read timeout made every first sync time out before
+# the reply started (and reported that as "endpoint unavailable").  The
+# detached daemon has nobody waiting on it; a lifecycle hook still keeps a
+# short budget and hands a slow bootstrap to the daemon instead of blocking.
+WATCHER_SNAPSHOT_TIMEOUT_SECONDS = 30
+# Unchanged lifecycle budget (Codex kills a hook at 8 s): a snapshot that does
+# not start within it is deferred to the daemon, not reported as an outage.
+LIFECYCLE_SNAPSHOT_TIMEOUT_SECONDS = AUXILIARY_HTTP_TIMEOUT_SECONDS
+# A reachable host that answers with an unusable snapshot (too large, not
+# JSON, schema-invalid, non-2xx) is not an outage. It retries on its own
+# bounded back-off instead of the outage counter.
+SYNC_FAILURE_BACKOFF_START_SECONDS = 60
+SYNC_FAILURE_BACKOFF_MAX_SECONDS = 30 * 60
 UPDATE_REMIND_AFTER_SECONDS = 24 * 60 * 60
 UPDATE_CHECK_INTERVAL_SECONDS = 5 * 60
 MANAGED_LAW_MAX_BYTES = 1024 * 1024
@@ -1510,6 +1525,15 @@ def prompt_status(cwd, data_dir=None):
     cwd = Path(cwd).resolve()
     link = _find_link(cwd)
     key, root, remote = _project_identity(cwd)
+    if link:
+        # The Git top level can be a parent folder holding several linked
+        # workspaces (``/workspace`` with ``/workspace/event-collector``).
+        # A linked checkout's root is the folder that owns its project.json,
+        # never an ancestor of it; otherwise the watcher subscribes the parent
+        # folder and writes this workspace's mirror into it.
+        link_root = Path(link[1]).resolve().parent.parent
+        if link_root != root and root in link_root.parents:
+            root = link_root
     state_path = _state_path(data_dir)
     state = _read_state(state_path)
     dismissed = bool((state.get("dismissed") or {}).get(key))
@@ -1765,6 +1789,23 @@ class HostedSnapshotDeadline(RuntimeError):
     """The live brief did not arrive inside the client's hook timeout."""
 
 
+class HostedSyncFailure(RuntimeError):
+    """The host answered, but its sync response cannot be used.
+
+    Distinct from a transport outage (nothing arrived) and from an
+    authentication rejection (HTTP 401/403): the watcher reports the exact
+    reason and retries on a bounded back-off without claiming the endpoint is
+    unavailable or touching the offline outage counter.
+    """
+
+    def __init__(self, message, failure_code=None, http_status=None):
+        super().__init__(message)
+        self.failure_code = str(failure_code or "sync_response_invalid")[:128]
+        # Deliberately not ``http_status``: _authentication_required_error
+        # reads that name, and a reachable-host failure is never an auth latch.
+        self.response_status = http_status
+
+
 def _settings_interval(config, entry=None):
     """Read the live server cadence with this exact AI credential.
 
@@ -1895,6 +1936,399 @@ def _watcher_subscription_missing_reason(entry):
     return None
 
 
+def _watcher_merge_duplicate_subscription(survivor, duplicate):
+    """Union one removed registration's durable queues into its survivor.
+
+    Live identity and sync authority stay with the survivor. Mail staged for
+    a different canonical actor is archived rather than mixed in, and parked
+    principal-change quarantine records are carried over so they stay visible.
+    """
+    archives = duplicate.get("identity_delivery_archives") or {}
+    if isinstance(archives, dict):
+        target_archives = survivor.setdefault("identity_delivery_archives", {})
+        for archived_actor, deliveries in archives.items():
+            if isinstance(deliveries, list):
+                target_archives.setdefault(
+                    archived_actor, []).extend(deliveries)
+    for field in ("quarantined_outboxes", "principal_changes"):
+        rows = duplicate.get(field)
+        if isinstance(rows, list) and rows:
+            target = survivor.setdefault(field, [])
+            if isinstance(target, list):
+                for row in rows:
+                    if row not in target:
+                        target.append(row)
+                del target[:-WATCHER_PRINCIPAL_HISTORY_LIMIT]
+    previous_actor = duplicate.get("canonical_actor_id")
+    if previous_actor and survivor.get("canonical_actor_id") \
+            and previous_actor != survivor["canonical_actor_id"]:
+        # Same installation does not make two actors' private delivery
+        # cursors interchangeable after explicit setup.
+        survivor.setdefault("identity_delivery_archives", {}).setdefault(
+            previous_actor, []).append({
+                field: duplicate.get(field) for field in (
+                    "attention", "pending_dispositions", "pending",
+                    "event_cursor", "attention_ack_cursor",
+                    "pending_disposition_total", "rendered")})
+        return
+    for field, identity_field in (
+            ("pending", "fingerprint"),
+            ("attention", "message_key"),
+            ("pending_dispositions", "message_key")):
+        target = survivor.setdefault(field, [])
+        known = {item.get(identity_field) for item in target
+                 if isinstance(item, dict)}
+        for item in duplicate.get(field) or []:
+            marker = item.get(identity_field) \
+                if isinstance(item, dict) else None
+            if marker and marker not in known:
+                target.append(item)
+                known.add(marker)
+    survivor["attention_ack_cursor"] = max(
+        int(survivor.get("attention_ack_cursor") or 0),
+        int(duplicate.get("attention_ack_cursor") or 0))
+    survivor["pending_disposition_total"] = max(
+        int(survivor.get("pending_disposition_total") or 0),
+        int(duplicate.get("pending_disposition_total") or 0))
+
+
+def _watcher_outbox_unsent_count(entry):
+    """Exact unsent/conflicted/unknown-outcome writes in one subscription's
+    current-principal outbox, or ``None`` when that cannot be proven.
+
+    The outbox partition is keyed by the subscription (its client id), so a
+    registration that is removed strands whatever it still holds. Callers
+    treat ``None`` as "may hold writes" and keep the registration.
+    """
+    if not isinstance(entry, dict):
+        return None
+    if not isinstance(entry.get("sync_scope"), dict):
+        # No authenticated identity was ever bound, so no mirror exists and
+        # queue_mutation could never have accepted a write for this client.
+        return 0
+    try:
+        adapter = _watcher_default_offline_factory(dict(entry), None)
+        if adapter is None:
+            return 0
+        pending = adapter.pending_mutations()
+        unsent = sum(1 for item in pending
+                     if item.get("sync_state") in {"ready", "blocked"})
+        return unsent + len(adapter.conflicts()) + len(
+            adapter.ambiguous_records(unresolved_only=True))
+    except Exception:
+        return None
+
+
+def _watcher_entry_may_hold_outbox_writes(entry):
+    count = _watcher_outbox_unsent_count(entry)
+    return count is None or count > 0
+
+
+def _watcher_root_link_state(entry):
+    """Does the subscription root itself resolve to the subscribed project?
+
+    Returns ``(state, detail)`` with state ``match``, ``mismatch`` or
+    ``unknown``. Only affirmative evidence is a mismatch: the root's own
+    nearest ``.attacca/project.json`` names a different workspace, or the
+    recorded link lives in a child folder of the root (the root is the parent
+    of the linked checkout, e.g. ``/workspace`` for
+    ``/workspace/event-collector``). Unreadable links are ``unknown``.
+    """
+    if not isinstance(entry, dict):
+        return "unknown", None
+    project_id = str(entry.get("project_id") or "").strip()
+    try:
+        root = Path(str(entry.get("root") or "")).expanduser()
+        if not project_id or not root.is_absolute() or not root.is_dir():
+            return "unknown", None
+        root = root.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return "unknown", None
+    for directory in (root,) + tuple(root.parents):
+        target = directory / ".attacca" / "project.json"
+        try:
+            mode = os.stat(str(target)).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return "unknown", str(target)
+        if not stat.S_ISREG(mode):
+            continue
+        try:
+            data = json.loads(target.read_text())
+        except (OSError, ValueError):
+            return "unknown", str(target)
+        linked = data.get("project_id") if isinstance(data, dict) else None
+        if not isinstance(linked, str) or not linked.strip():
+            return "unknown", str(target)
+        if linked.strip() == project_id:
+            return "match", str(target)
+        return "mismatch", "%s names workspace %s" % (target, linked.strip())
+    # No link at or above the root. Only the recorded link, still present
+    # and still naming this workspace, proves the registration inconsistent;
+    # a missing link is left to the sustained-absence grace period.
+    link = entry.get("link_path")
+    try:
+        link_path = Path(str(link or "")).expanduser()
+        if link and link_path.is_absolute() and link_path.is_file():
+            checkout = link_path.resolve().parent.parent
+            data = json.loads(link_path.read_text())
+            if checkout != root and isinstance(data, dict) and str(
+                    data.get("project_id") or "").strip() == project_id:
+                if root in checkout.parents:
+                    return "mismatch", (
+                        "root %s is a parent folder of the linked checkout "
+                        "%s" % (root, checkout))
+                return "mismatch", (
+                    "root %s is outside the linked checkout %s" % (
+                        root, checkout))
+    except (OSError, ValueError, RuntimeError):
+        return "unknown", None
+    return "unknown", None
+
+
+def _watcher_effective_actor(entry):
+    """The exact actor a subscription selects, or None when not provable."""
+    try:
+        actor = _watcher_bound_actor(entry) or entry.get("canonical_actor_id")
+    except Exception:
+        return None
+    if actor:
+        return str(actor)
+    hint = str(entry.get("actor") or "").strip()
+    project = str(entry.get("project_id") or "").strip()
+    # A canonical hint passed by setup names the actor exactly; a bare
+    # runtime hint ("claude") is resolved by the server and is not proof.
+    if project and hint.startswith(project + ".") and hint.count(".") >= 2:
+        return hint
+    return None
+
+
+def _watcher_subscription_sort_key(item):
+    """Survivor preference: the newest registration.
+
+    Lifecycle hooks re-register their own key at every boundary, so the
+    registration that hooks read and deliver from is the newest one in steady
+    state. Preferring an older, merely better-synced entry would strand
+    delivery on a key no hook looks up; a dropped mirror is re-bootstrapped.
+    """
+    key, entry = item
+    return (str(entry.get("last_registered_at") or ""), key)
+
+
+def _watcher_matching_subscription(status, config, runtime=None):
+    """An existing registration for this exact checkout, workspace and actor.
+
+    ``setup``/``watch start`` pass the canonical actor while lifecycle hooks
+    pass the runtime hint, which hashes to a different subscription key for
+    the very same checkout and AI. Reusing the existing registration keeps one
+    subscription (and its mirror, outbox and queues) instead of adding a
+    fresh, never-synced duplicate.
+    """
+    try:
+        runtime = runtime or _runtime_name()
+        identity = _runtime_actor(config, status["project_id"], runtime=runtime)
+        wanted = {
+            "server_url": _normalized_server_url(config.get("url")),
+            "project_id": status["project_id"],
+            "runtime": runtime,
+            "root": str(Path(status["root"]).resolve()),
+            "device_id": _local_device_id(),
+        }
+        probe = dict(wanted, actor=identity["actor"],
+                     client_instance=_client_instance_id(runtime))
+        actor = _watcher_effective_actor(probe)
+        if not actor:
+            return None
+        state = _read_state(_watcher_state_path())
+    except Exception:
+        return None
+    if _watcher_subscription_key(status, config, runtime=runtime) in (
+            state.get("subscriptions") or {}):
+        return None
+    matches = []
+    for key, entry in (state.get("subscriptions") or {}).items():
+        if not isinstance(entry, dict) or entry.get("key") != key:
+            continue
+        try:
+            same = all(
+                (_normalized_server_url(entry.get(name))
+                 if name == "server_url" else
+                 str(Path(entry.get(name)).resolve()) if name == "root"
+                 else entry.get(name)) == value
+                for name, value in wanted.items())
+        except Exception:
+            continue
+        if same and entry.get("actor") and \
+                _watcher_effective_actor(entry) == actor:
+            matches.append((key, entry))
+    if not matches:
+        return None
+    matches.sort(key=_watcher_subscription_sort_key)
+    return matches[-1][1]
+
+
+def _watcher_record_prune_log(state, events, source):
+    if not events:
+        return
+    log = state.setdefault("subscription_prune_log", [])
+    if not isinstance(log, list):
+        log = state["subscription_prune_log"] = []
+    stamp = datetime.now(timezone.utc).isoformat()
+    for event in events:
+        log.append(dict(event, at=stamp, source=source))
+    del log[:-50]
+
+
+def _prune_stale_and_duplicate_subscriptions(source="watch_start"):
+    """Remove registrations for the wrong root and exact duplicates.
+
+    Runs on watch start, setup and daemon start. Two passes:
+
+    * a subscription whose root does not itself resolve to its workspace
+      (see :func:`_watcher_root_link_state`) is stale;
+    * subscriptions agreeing on (server, workspace, real root, exact actor)
+      are duplicates; the verified/newest one survives and the others'
+      durable queues are merged into it.
+
+    A registration whose outbox may still hold unsent writes is never
+    removed: it is kept (and marked) until those writes drain, and reported.
+    Every removal and retention is returned and logged exactly.
+    """
+    path = _watcher_state_path()
+    state = _read_state(path)
+    subscriptions = state.get("subscriptions")
+    if not isinstance(subscriptions, dict):
+        return {"pruned": [], "deduplicated": [], "retained": []}
+    stale = {}
+    for key, entry in subscriptions.items():
+        if not isinstance(entry, dict):
+            continue
+        link_state, detail = _watcher_root_link_state(entry)
+        if link_state == "mismatch":
+            stale[key] = detail
+    groups = {}
+    for key, entry in subscriptions.items():
+        if not isinstance(entry, dict) or key in stale:
+            continue
+        actor = _watcher_effective_actor(entry)
+        try:
+            root = str(Path(entry["root"]).expanduser().resolve())
+            identity = (_normalized_server_url(entry.get("server_url")),
+                        str(entry.get("project_id") or ""), root, actor)
+        except Exception:
+            continue
+        if all(identity):
+            groups.setdefault(identity, []).append((key, entry))
+    duplicates = {}
+    for rows in groups.values():
+        if len(rows) < 2:
+            continue
+        rows.sort(key=_watcher_subscription_sort_key)
+        survivor_key = rows[-1][0]
+        for key, _ in rows[:-1]:
+            duplicates[key] = survivor_key
+    candidates = set(stale) | set(duplicates)
+    # Exact outbox inspection happens outside the state lock.
+    unsent = {key: _watcher_outbox_unsent_count(subscriptions[key])
+              for key in candidates}
+    observed = {key: json.dumps([
+        subscriptions[key].get("last_registered_at"),
+        subscriptions[key].get("root"), subscriptions[key].get("project_id"),
+        subscriptions[key].get("sync_scope"),
+    ], sort_keys=True, default=str) for key in candidates}
+    result = {"pruned": [], "deduplicated": [], "retained": []}
+
+    def describe(key, entry):
+        return {"key": key, "project_id": entry.get("project_id"),
+                "root": entry.get("root"),
+                "actor": entry.get("canonical_actor_id") or entry.get("actor"),
+                "offline_directory": entry.get("offline_directory")}
+
+    def mutate(state_value):
+        live = state_value.get("subscriptions")
+        if not isinstance(live, dict):
+            return
+        events = []
+        for key in sorted(candidates):
+            entry = live.get(key)
+            if not isinstance(entry, dict) or json.dumps([
+                    entry.get("last_registered_at"), entry.get("root"),
+                    entry.get("project_id"), entry.get("sync_scope"),
+            ], sort_keys=True, default=str) != observed[key]:
+                continue  # re-registered or changed meanwhile; next pass
+            if key in duplicates and duplicates[key] not in live:
+                continue
+            count = unsent.get(key)
+            reason = ("stale root: %s" % stale[key]) if key in stale \
+                else "duplicate of %s" % duplicates[key]
+            if count is None or count > 0:
+                note = ("kept: its outbox holds %d unsent write(s)" % count
+                        if count else
+                        "kept: its outbox could not be proven empty")
+                field = "stale_root_retained_reason" if key in stale \
+                    else "duplicate_retained_reason"
+                entry[field] = "%s; %s" % (reason, note)
+                row = dict(describe(key, entry), reason=reason,
+                           action="retained", unsent_outbox_writes=count,
+                           detail=note)
+                result["retained"].append(row)
+                events.append(row)
+                continue
+            survivor = live.get(duplicates.get(key)) if key in duplicates \
+                else None
+            if survivor is None and key in stale:
+                # Carry staged mail/notices to the correctly rooted
+                # registration of the same workspace and actor, if any.
+                actor = _watcher_effective_actor(entry)
+                for other_key, other in live.items():
+                    if other_key != key and other_key not in candidates \
+                            and isinstance(other, dict) \
+                            and other.get("project_id") == \
+                            entry.get("project_id") \
+                            and _normalized_server_url(
+                                other.get("server_url")) == \
+                            _normalized_server_url(entry.get("server_url")) \
+                            and actor and \
+                            _watcher_effective_actor(other) == actor:
+                        survivor = other
+                        break
+            if isinstance(survivor, dict):
+                _watcher_merge_duplicate_subscription(survivor, entry)
+            live.pop(key, None)
+            row = dict(describe(key, entry), reason=reason,
+                       action="removed",
+                       merged_into=survivor.get("key")
+                       if isinstance(survivor, dict) else None)
+            (result["pruned"] if key in stale
+             else result["deduplicated"]).append(row)
+            events.append(row)
+        _watcher_record_prune_log(state_value, events, source)
+
+    _mutate_state(path, mutate)
+    lines = ["subscription %s %s (%s; project %s; root %s)" % (
+        row["key"], row["action"], row["reason"], row["project_id"],
+        row["root"]) for row in
+        result["pruned"] + result["deduplicated"] + result["retained"]]
+    if lines and os.environ.get("ATTACCA_WATCHER_PROCESS") == "1":
+        for line in lines:
+            _watcher_daemon_log(line)  # stderr is the daemon's watcher.log
+    elif lines:
+        # watch start / setup: stdout carries the JSON result, so append the
+        # same lines to the private watcher log directly.
+        try:
+            descriptor = _open_private_watcher_file(
+                path.with_name("watcher.log"), os.O_WRONLY | os.O_APPEND,
+                create=True)
+            with os.fdopen(descriptor, "a", encoding="utf-8") as log:
+                for line in lines:
+                    log.write("[attacca-watcher] %s %s\n" % (
+                        datetime.now(timezone.utc).isoformat(), line))
+        except Exception:
+            pass
+    return result
+
+
 def _prune_missing_watcher_subscriptions(now=None):
     """Age out sustained, filesystem-proven dead checkout registrations.
 
@@ -1985,48 +2419,17 @@ def _prune_missing_watcher_subscriptions(now=None):
                 str(item[1].get("last_registered_at") or ""), item[0]))
             survivor_key, survivor = rows[-1]
             for duplicate_key, duplicate in rows[:-1]:
-                archives = duplicate.get("identity_delivery_archives") or {}
-                if isinstance(archives, dict):
-                    target_archives = survivor.setdefault(
-                        "identity_delivery_archives", {})
-                    for archived_actor, deliveries in archives.items():
-                        if isinstance(deliveries, list):
-                            target_archives.setdefault(
-                                archived_actor, []).extend(deliveries)
-                previous_actor = duplicate.get("canonical_actor_id")
-                if previous_actor and survivor.get("canonical_actor_id") \
-                        and previous_actor != survivor["canonical_actor_id"]:
-                    # Same installation does not make two actors' private
-                    # delivery cursors interchangeable after explicit setup.
-                    survivor.setdefault("identity_delivery_archives", {}).setdefault(
-                        previous_actor, []).append({
-                            field: duplicate.get(field) for field in (
-                                "attention", "pending_dispositions", "pending",
-                                "event_cursor", "attention_ack_cursor",
-                                "pending_disposition_total", "rendered")})
-                    subscriptions.pop(duplicate_key, None)
-                    result["deduplicated"].append({
-                        "removed": duplicate_key, "survivor": survivor_key})
+                if _watcher_entry_may_hold_outbox_writes(duplicate):
+                    # Its exact-once outbox is keyed by this subscription;
+                    # removing it would strand queued writes. Keep it until
+                    # the watcher has drained them.
+                    duplicate["duplicate_retained_reason"] = (
+                        "pending offline outbox writes")
+                    result.setdefault("retained", []).append({
+                        "key": duplicate_key, "survivor": survivor_key,
+                        "reason": "pending offline outbox writes"})
                     continue
-                for field, identity_field in (
-                        ("pending", "fingerprint"),
-                        ("attention", "message_key"),
-                        ("pending_dispositions", "message_key")):
-                    target = survivor.setdefault(field, [])
-                    known = {item.get(identity_field) for item in target
-                             if isinstance(item, dict)}
-                    for item in duplicate.get(field) or []:
-                        marker = item.get(identity_field) \
-                            if isinstance(item, dict) else None
-                        if marker and marker not in known:
-                            target.append(item)
-                            known.add(marker)
-                survivor["attention_ack_cursor"] = max(
-                    int(survivor.get("attention_ack_cursor") or 0),
-                    int(duplicate.get("attention_ack_cursor") or 0))
-                survivor["pending_disposition_total"] = max(
-                    int(survivor.get("pending_disposition_total") or 0),
-                    int(duplicate.get("pending_disposition_total") or 0))
+                _watcher_merge_duplicate_subscription(survivor, duplicate)
                 subscriptions.pop(duplicate_key, None)
                 result["deduplicated"].append({
                     "removed": duplicate_key, "survivor": survivor_key})
@@ -2588,8 +2991,15 @@ def _watcher_status_payload(session_id=None):
                 "pending_approval_status", "pending_approval_checked_at_epoch",
                 "pending_approval_error",
                 "local_path_missing_since_epoch",
-                "local_path_missing_observations")
-        } | {"pending_count": len(entry.get("pending") or []),
+                "local_path_missing_observations", "link_path",
+                "last_identity_recovery_error", "sync_failure_code",
+                "sync_failure_count", "sync_failure_retry_seconds",
+                "principal_change", "stale_root_retained_reason")
+        } | _watcher_quarantine_overview(entry) | {
+             "principal_id": (entry.get("sync_scope") or {}).get(
+                 "principal_id")
+             if isinstance(entry.get("sync_scope"), dict) else None,
+             "pending_count": len(entry.get("pending") or []),
              "queued_notice_count": len(entry.get("pending") or []),
              "transport_health": _watcher_transport_health(entry, daemon["alive"]),
              "receiver_health": _session_receiver_health(
@@ -2598,7 +3008,167 @@ def _watcher_status_payload(session_id=None):
     return {"daemon": daemon, "daemon_launch": launch,
             "current_launch": dict(current or {}),
             "subscriptions": subscriptions,
+            "quarantined_write_count": sum(
+                int(row.get("quarantined_write_count") or 0)
+                for row in subscriptions),
+            "subscription_prune_log": list(
+                state.get("subscription_prune_log") or [])[-20:],
             "state_path": str(_watcher_state_path())}
+
+
+def _remap_local_refs(value, mapping):
+    """Point ``$local_ref`` values at replayed mutation ids."""
+    if isinstance(value, dict):
+        if set(value) == {"$local_ref", "path"} and \
+                value["$local_ref"] in mapping:
+            return {"$local_ref": mapping[value["$local_ref"]],
+                    "path": copy.deepcopy(value["path"])}
+        return {key: _remap_local_refs(child, mapping)
+                for key, child in value.items()}
+    if isinstance(value, list):
+        return [_remap_local_refs(child, mapping) for child in value]
+    return copy.deepcopy(value)
+
+
+def _watcher_quarantine_command(replay=False, as_principal=None,
+                                subscription=None):
+    """Review, or explicitly replay, writes parked by a principal change.
+
+    Listing is read-only. Replay is an explicit human action: it requires
+    ``as_principal`` to name the principal the subscription is currently
+    authenticated as, re-queues each unsent parked write - in its original
+    order, with deterministic new mutation ids - into that principal's own
+    durable outbox, and then lets the watcher deliver it with ordinary
+    exact-once receipts. The original outbox is left byte-for-byte intact.
+    Conflicted or unknown-outcome writes are listed, never replayed.
+    """
+    protocol, offline, _ = _watcher_sync_modules()
+    state = _read_state(_watcher_state_path())
+    selected = []
+    for key, entry in sorted((state.get("subscriptions") or {}).items()):
+        if not isinstance(entry, dict):
+            continue
+        if subscription and not key.startswith(str(subscription)):
+            continue
+        overview = _watcher_quarantine_overview(entry)
+        if overview["quarantined_outboxes"]:
+            selected.append((key, entry, overview))
+    listing = [{
+        "key": key, "project_id": entry.get("project_id"),
+        "root": entry.get("root"),
+        "current_principal": (entry.get("sync_scope") or {}).get(
+            "principal_id") if isinstance(entry.get("sync_scope"), dict)
+        else None,
+        **overview,
+    } for key, entry, overview in selected]
+    if not replay:
+        return {"ok": True, "subscriptions": listing,
+                "quarantined_write_count": sum(
+                    row["quarantined_write_count"] for row in listing),
+                "replay": ("review each write, then run `attacca watch "
+                           "quarantine --replay --as <current principal> "
+                           "[--subscription <key prefix>]`")}
+    if not as_principal:
+        return {"ok": False, "subscriptions": listing,
+                "error": "--replay requires --as <current principal> to "
+                         "confirm who the writes will be recorded as"}
+    if len(selected) > 1 and not subscription:
+        return {"ok": False, "subscriptions": listing,
+                "error": "several subscriptions hold quarantined writes; "
+                         "choose one with --subscription <key prefix>"}
+    results = []
+    for key, entry, _ in selected:
+        scope = entry.get("sync_scope")
+        current_principal = scope.get("principal_id") \
+            if isinstance(scope, dict) else None
+        if current_principal != as_principal:
+            results.append({
+                "key": key, "ok": False,
+                "error": "subscription is authenticated as %r, not %r; "
+                         "nothing was replayed" % (
+                             current_principal, as_principal)})
+            continue
+        target = _watcher_build_offline_adapter(entry)
+        if target is None:
+            results.append({"key": key, "ok": False,
+                            "error": "no verified mirror for the current "
+                                     "principal; sync first"})
+            continue
+        replayed_records = []
+        for record in entry.get("quarantined_outboxes") or []:
+            if not isinstance(record, dict) or \
+                    record.get("status", "quarantined") != "quarantined":
+                continue
+            old_scope = protocol.validate_scope(record["previous_scope"])
+            if any(old_scope[name] != scope[name] for name in (
+                    "server_id", "project_id", "actor_id")):
+                replayed_records.append({
+                    "detected_at": record.get("detected_at"), "ok": False,
+                    "error": "quarantined scope does not match this actor"})
+                continue
+            source = offline.OfflineProjectSync(
+                _watcher_state_path().parent / "offline",
+                entry["server_url"], old_scope,
+                record.get("previous_client_id") or
+                _watcher_sync_client_id(entry),
+                record.get("previous_device_id") or
+                entry.get("device_id") or _local_device_id(),
+                visibility_fingerprint=None,
+                projection_capabilities=record.get(
+                    "previous_projection_capabilities"))
+            pending = [item for item in source.pending_mutations()
+                       if item.get("sync_state") in {"ready", "blocked"}]
+            pending.sort(key=lambda item: int(item.get("client_sequence") or 0))
+            mapping = {}
+            queued = []
+            for item in pending:
+                old_id = item["client_mutation_id"]
+                new_id = "rq_" + hashlib.sha256(json.dumps([
+                    old_id, as_principal, record.get("detected_at"),
+                ]).encode("utf-8")).hexdigest()[:40]
+                depends = [mapping[value] for value in
+                           item.get("depends_on") or [] if value in mapping]
+                target.queue_mutation(
+                    item["operation"],
+                    _remap_local_refs(item.get("payload"), mapping),
+                    metadata=copy.deepcopy(item.get("metadata") or {}),
+                    depends_on=depends or None, client_mutation_id=new_id)
+                mapping[old_id] = new_id
+                queued.append({"from": old_id, "to": new_id,
+                               "operation": item["operation"]})
+            unresolved = len(source.conflicts()) + len(
+                source.ambiguous_records(unresolved_only=True))
+            replayed_records.append({
+                "detected_at": record.get("detected_at"), "ok": True,
+                "queued": queued, "not_replayed_unresolved": unresolved})
+        done = {row["detected_at"]: row for row in replayed_records
+                if row.get("ok")}
+
+        def persist(state_value):
+            live = (state_value.get("subscriptions") or {}).get(key)
+            if not live:
+                return
+            for record in live.get("quarantined_outboxes") or []:
+                row = done.get(record.get("detected_at"))
+                if not isinstance(record, dict) or row is None:
+                    continue
+                record["replayed_at"] = datetime.now(timezone.utc).isoformat()
+                record["replayed_as"] = as_principal
+                record["replayed_ids"] = row["queued"]
+                record["status"] = "replayed" if not \
+                    row["not_replayed_unresolved"] else "partially_replayed"
+            live["next_poll_at_epoch"] = 0
+            live["wake_reason"] = "quarantine_replayed"
+
+        _mutate_state(_watcher_state_path(), persist)
+        try:
+            _watcher_wake_subscription(key, "quarantine_replayed")
+        except Exception:
+            pass
+        results.append({"key": key, "ok": True, "records": replayed_records})
+    return {"ok": all(row.get("ok") for row in results) and bool(results),
+            "replayed": results,
+            "error": None if results else "no quarantined writes found"}
 
 
 def _desktop_notify(project_id, summary):
@@ -2806,9 +3376,21 @@ def _watcher_identity_refresh_needed(entry):
                 (bound and bound != entry.get("canonical_actor_id")))
 
 
-def _watcher_fetch_sync_snapshot(entry, transport=None):
-    """Fetch a freshly authorized identity snapshot for cache bootstrap."""
+def _watcher_fetch_sync_snapshot(entry, transport=None, timeout=None,
+                                 allow_principal_change=False):
+    """Fetch a freshly authorized identity snapshot for cache bootstrap.
+
+    ``allow_principal_change`` admits exactly one transition: the same
+    server, workspace and canonical AI actor, now proven by a currently valid
+    client credential to belong to a different human principal (for example
+    the compatibility owner ``user`` becoming the signed-in account ``jack``
+    when login protection is enabled).  The caller must rebuild the mirror
+    for that principal and quarantine the old principal's queued writes; any
+    other stable-scope change still fails closed.
+    """
     protocol, offline, client = _watcher_sync_modules()
+    timeout = WATCHER_SNAPSHOT_TIMEOUT_SECONDS if timeout is None \
+        else float(timeout)
     token = _watcher_api_token(entry)
     if token is not None and (
             not isinstance(token, str) or not token.strip() or
@@ -2878,10 +3460,19 @@ def _watcher_fetch_sync_snapshot(entry, transport=None):
         offline.normalize_server_url(entry["server_url"]),
         quote(str(entry["project_id"]), safe=""),
         urlencode(protocol.projection_capabilities_query(capabilities)))
-    response = request_transport.request(
-        "GET", url, headers=headers,
-        body=None, timeout=AUXILIARY_HTTP_TIMEOUT_SECONDS,
-        max_response_bytes=protocol.MAX_SNAPSHOT_BYTES)
+    try:
+        response = request_transport.request(
+            "GET", url, headers=headers,
+            body=None, timeout=timeout,
+            max_response_bytes=protocol.MAX_SNAPSHOT_BYTES)
+    except client.SyncResponseError as error:
+        # The transport read a reply and refused it (for example a body over
+        # the snapshot ceiling). The host is reachable.
+        raise HostedSyncFailure(
+            "sync snapshot response was refused: %s" % _trim(error, 200),
+            failure_code=getattr(error, "protocol_code", None) or
+            "sync_response_invalid",
+            http_status=getattr(error, "http_status", None)) from error
     if not isinstance(response, client.JsonHttpResponse) \
             or not isinstance(response.status, int) \
             or isinstance(response.status, bool) \
@@ -2895,21 +3486,52 @@ def _watcher_fetch_sync_snapshot(entry, transport=None):
             "No client credential was sent; Attacca denied the selected anonymous AI scope",
             http_status=response.status)
     if not 200 <= response.status < 300:
-        raise RuntimeError(
-            "sync snapshot endpoint returned HTTP %d" % response.status)
+        detail = code = None
+        try:
+            reply = json.loads(response.body[:client.MAX_ERROR_BODY_BYTES]
+                               .decode("utf-8"))
+            if isinstance(reply, dict):
+                code = reply.get("code") if isinstance(
+                    reply.get("code"), str) else None
+                detail = reply.get("error") if isinstance(
+                    reply.get("error"), str) else None
+        except (UnicodeDecodeError, ValueError):
+            pass
+        raise HostedSyncFailure(
+            "sync snapshot endpoint returned HTTP %d%s%s" % (
+                response.status, " (%s)" % code[:64] if code else "",
+                ": %s" % _trim(detail, 160) if detail else ""),
+            failure_code=code[:64] if code else
+            "sync_http_%d" % response.status,
+            http_status=response.status)
     if len(response.body) > protocol.MAX_SNAPSHOT_BYTES:
-        raise RuntimeError("sync snapshot exceeded its bounded size")
+        raise HostedSyncFailure(
+            "sync snapshot of %d bytes exceeded its %d-byte bound" % (
+                len(response.body), protocol.MAX_SNAPSHOT_BYTES),
+            failure_code="envelope_too_large", http_status=response.status)
     if "application/json" not in str(
             response.headers.get("content-type") or "").lower():
-        raise RuntimeError("sync snapshot response is not JSON")
+        raise HostedSyncFailure(
+            "sync snapshot response is not JSON",
+            failure_code="sync_response_not_json",
+            http_status=response.status)
     try:
         value = json.loads(response.body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as error:
+        raise HostedSyncFailure(
+            "sync snapshot response is malformed JSON (%d bytes)" %
+            len(response.body), failure_code="sync_response_malformed_json",
+            http_status=response.status) from error
+    try:
         snapshot = protocol.validate_snapshot(value)
         protocol.validate_projection_for_capabilities(
             snapshot["projection"], snapshot["scope"], capabilities)
     except Exception as error:
-        raise RuntimeError(
-            "sync snapshot failed schema-v1 validation: %s" % error) from error
+        raise HostedSyncFailure(
+            "sync snapshot failed schema-v1 validation: %s" % error,
+            failure_code=getattr(error, "code", None) and
+            "sync_schema_%s" % getattr(error, "code") or
+            "sync_schema_invalid", http_status=response.status) from error
     scope = snapshot["scope"]
     selected = _watcher_request_actor(entry)
     # An exact saved actor takes precedence over a stale watcher identity.
@@ -2932,12 +3554,33 @@ def _watcher_fetch_sync_snapshot(entry, transport=None):
     previous = entry.get("sync_scope")
     if isinstance(previous, dict):
         previous = protocol.validate_scope(previous)
+        if _watcher_principal_change_allowed(
+                previous, scope, credential_sent=bool(token)) \
+                and allow_principal_change:
+            return snapshot
         stable = ("server_id", "project_id", "principal_id")
         if any(previous[name] != scope[name] for name in stable):
             raise HostedAuthenticationRequired(
                 "sync snapshot changed server, project, or human principal",
                 http_status=403)
     return snapshot
+
+
+def _watcher_principal_change_allowed(previous, scope, credential_sent):
+    """True only for a credential-proven human change of the same AI actor.
+
+    Server and workspace must be identical and the canonical AI actor, its
+    type and role must be unchanged; only ``principal_id`` may differ.  An
+    anonymous compatibility response never proves a new human, so it can
+    never move cached authority from one principal to another.
+    """
+    if not credential_sent or not isinstance(previous, dict) \
+            or not isinstance(scope, dict):
+        return False
+    if previous.get("principal_id") == scope.get("principal_id"):
+        return False
+    return all(previous.get(name) == scope.get(name) for name in (
+        "server_id", "project_id", "actor_id", "actor_type", "role"))
 
 
 def _watcher_recover_identity(key, entry, transport=None):
@@ -2947,8 +3590,13 @@ def _watcher_recover_identity(key, entry, transport=None):
     refuses an actor/role reset while that outbox contains unresolved writes.
     A failed fetch/install leaves the authentication latch and old queues
     intact, so no stale bytes can become a successful recovery report.
+
+    A credential-proven change of only the human principal (same server,
+    workspace and canonical actor) rebuilds the mirror for the new principal;
+    see :func:`_watcher_install_sync_snapshot`.
     """
-    snapshot = _watcher_fetch_sync_snapshot(entry, transport=transport)
+    snapshot = _watcher_fetch_sync_snapshot(
+        entry, transport=transport, allow_principal_change=True)
     scope = snapshot["scope"]
     selected = dict(entry)
     selected.update({"canonical_actor_id": scope["actor_id"],
@@ -3007,6 +3655,315 @@ def _watcher_reclassify_staged_attention(entry, snapshot):
                         _watcher_rendered_key(row), None)
 
 
+WATCHER_QUARANTINE_LIST_LIMIT = 50
+WATCHER_PRINCIPAL_HISTORY_LIMIT = 10
+
+
+def _safe_path_label(value, limit=48):
+    text = re.sub(r"[^A-Za-z0-9._-]+", "-", str(value or "")).strip("-.")
+    return (text or "unknown")[:limit]
+
+
+def _watcher_backup_principal_mirror(old_engine, to_principal):
+    """Copy the previous principal's mirror bytes beside its partition.
+
+    The original file is left in place; the copy survives a later reuse of
+    that principal partition. Created exclusively with private permissions.
+    """
+    source = old_engine.mirror_path
+    if not source.is_file() or source.is_symlink():
+        return None
+    directory = old_engine.directory / "principal-change-backups"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if directory.is_symlink() or not directory.is_dir():
+        raise RuntimeError("principal backup directory is not a safe directory")
+    os.chmod(str(directory), 0o700)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    target = directory / ("%s-%s-to-%s.json" % (
+        stamp, str(old_engine.mirror_key)[:19], _safe_path_label(to_principal)))
+    data = source.read_bytes()
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(str(target), flags, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(descriptor, view)
+            view = view[written:]
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return str(target)
+
+
+def _watcher_inspect_previous_principal(key, entry, previous_scope,
+                                        previous_visibility, scope,
+                                        capabilities):
+    """Back up and count the old principal's mirror/outbox; never replay it.
+
+    The old outbox stays byte-for-byte on disk in its own principal partition.
+    Nothing here appends to it, moves it, or re-queues it: replaying another
+    human's writes as the newly authenticated principal must be an explicit,
+    reviewed action, never a side effect of re-authentication.
+    """
+    protocol, offline, _ = _watcher_sync_modules()
+    storage_root = _watcher_state_path().parent / "offline"
+    record = {
+        "from_principal": previous_scope["principal_id"],
+        "to_principal": scope["principal_id"],
+        "server_id": scope["server_id"],
+        "project_id": scope["project_id"],
+        "actor_id": scope["actor_id"],
+        "detected_at": datetime.now(timezone.utc).isoformat(),
+        "previous_scope": dict(previous_scope),
+        "previous_visibility_fingerprint": previous_visibility,
+        "previous_projection_capabilities": capabilities,
+        # The outbox partition is keyed by this exact client and device; keep
+        # both so a later review/replay opens exactly these records even if
+        # the subscription is merged into another registration.
+        "previous_client_id": _watcher_sync_client_id(entry),
+        "previous_device_id": entry.get("device_id") or _local_device_id(),
+        "previous_storage_directory": None,
+        "outbox_directory": None,
+        "backup_path": None,
+        "pending_count": 0,
+        "conflict_count": 0,
+        "awaiting_count": 0,
+        "ambiguous_count": 0,
+        "ambiguous_unjournaled_count": 0,
+        "mutations": [],
+        "inspect_error": None,
+    }
+    try:
+        record["previous_storage_directory"] = str(
+            storage_root / offline.mirror_storage_key(
+                entry["server_url"], previous_scope["project_id"],
+                previous_scope["principal_id"]))
+        old = offline.OfflineProjectSync(
+            storage_root, entry["server_url"], previous_scope,
+            record["previous_client_id"], record["previous_device_id"],
+            # Visibility is not needed to read the journal, and a drifted
+            # pin must not hide queued writes from this inspection.
+            visibility_fingerprint=None,
+            projection_capabilities=capabilities)
+    except Exception as error:
+        record["inspect_error"] = _trim(error, 240)
+        record["quarantined"] = True
+        return record
+    record["outbox_directory"] = str(old.outbox_directory)
+    try:
+        if old.has_mirror():
+            record["backup_path"] = _watcher_backup_principal_mirror(
+                old, scope["principal_id"])
+    except Exception as error:
+        record["backup_error"] = _trim(error, 240)
+    try:
+        pending = old.pending_mutations()
+        conflicts = old.conflicts()
+        ambiguous = old.ambiguous_records(unresolved_only=True)
+        record["pending_count"] = sum(
+            1 for item in pending
+            if item.get("sync_state") in {"ready", "blocked"})
+        record["awaiting_count"] = sum(
+            1 for item in pending
+            if item.get("sync_state") == "awaiting_convergence")
+        record["conflict_count"] = len(conflicts)
+        record["ambiguous_count"] = len(ambiguous)
+        rows = []
+        for item in pending:
+            rows.append({
+                "client_mutation_id": item.get("client_mutation_id"),
+                "operation": item.get("operation"),
+                "created_at": item.get("created_at"),
+                "client_sequence": item.get("client_sequence"),
+                "sync_state": item.get("sync_state"),
+            })
+        for item in conflicts:
+            rows.append({
+                "client_mutation_id": item.get("client_mutation_id"),
+                "operation": (item.get("mutation") or {}).get("operation")
+                if isinstance(item.get("mutation"), dict)
+                else item.get("operation"),
+                "sync_state": "conflict",
+            })
+        record["mutations"] = rows[:WATCHER_QUARANTINE_LIST_LIMIT]
+        record["mutations_omitted"] = max(
+            0, len(rows) - WATCHER_QUARANTINE_LIST_LIMIT)
+        try:
+            record["ambiguous_unjournaled_count"] = len(
+                old.unjournaled_ambiguous_records())
+        except Exception:
+            pass
+    except Exception as error:
+        # An unreadable journal is preserved and reported as quarantined: it
+        # may hold writes, so it can never be treated as provably empty.
+        record["inspect_error"] = _trim(error, 240)
+    # Writes the host already accepted (awaiting convergence) are listed for
+    # review but need no replay; everything else is parked.
+    record["quarantined"] = bool(
+        record["pending_count"] or record["conflict_count"]
+        or record["ambiguous_count"]
+        or record["ambiguous_unjournaled_count"] or record["inspect_error"])
+    return record
+
+
+def _watcher_quarantine_count(record):
+    """Writes parked under the old principal that never reached the host."""
+    if not isinstance(record, dict):
+        return 0
+    unresolved = int(record.get("conflict_count") or 0) + int(
+        record.get("ambiguous_count") or 0)
+    if record.get("status") == "partially_replayed":
+        # The unsent writes were explicitly replayed; only the conflicted or
+        # unknown-outcome ones still need a human decision.
+        return unresolved
+    return int(record.get("pending_count") or 0) + unresolved
+
+
+def _watcher_quarantine_summary_text(project_id, record):
+    """Human/AI-facing explanation of one principal change."""
+    old = record.get("from_principal")
+    new = record.get("to_principal")
+    lines = [
+        "ATTACCA HUMAN PRINCIPAL CHANGED · %s" % project_id,
+        "- Same server, workspace and AI actor %s; the hosted server now "
+        "authenticates this client as '%s' instead of '%s'. The verified "
+        "offline mirror was rebuilt for '%s'%s." % (
+            record.get("actor_id"), new, old, new,
+            " (previous projection backed up at %s)" % record["backup_path"]
+            if record.get("backup_path") else ""),
+    ]
+    if record.get("quarantined"):
+        count = _watcher_quarantine_count(record)
+        detail = []
+        for name, label in (("pending_count", "unsent"),
+                            ("conflict_count", "conflicted"),
+                            ("ambiguous_count", "unknown outcome"),
+                            ("awaiting_count", "already accepted by the host "
+                                               "and listed only for review")):
+            if record.get(name):
+                detail.append("%d %s" % (record[name], label))
+        if record.get("inspect_error"):
+            detail.append("outbox could not be fully read: %s" %
+                          record["inspect_error"])
+        lines.append(
+            "- %d offline write(s) queued as '%s' were QUARANTINED, not "
+            "replayed as '%s' (%s). They are preserved unchanged on disk in "
+            "%s." % (count, old, new, "; ".join(detail) or "see status",
+                     record.get("outbox_directory") or
+                     record.get("previous_storage_directory")))
+        lines.append(
+            "- Review them with `attacca watch status` (subscription field "
+            "quarantined_outboxes lists each id and operation). To apply one, "
+            "re-issue it deliberately through the live Attacca tools, where it "
+            "is recorded as Run by '%s', or replay the reviewed set with "
+            "`attacca watch quarantine --replay --as %s`. Nothing is replayed "
+            "automatically." % (new, new))
+    else:
+        lines.append(
+            "- The previous principal's outbox held no unsent write, so "
+            "nothing was quarantined%s. Reads and new writes continue as "
+            "'%s'." % (
+                " (%d write(s) it had already delivered stay recorded there)"
+                % record["awaiting_count"]
+                if record.get("awaiting_count") else "", new))
+    return "\n".join(lines)
+
+
+def _watcher_record_principal_change(current, record):
+    """Persist one principal change and queue its notice (state lock held)."""
+    summary = {name: record.get(name) for name in (
+        "from_principal", "to_principal", "actor_id", "detected_at",
+        "backup_path", "backup_error", "outbox_directory",
+        "previous_storage_directory", "quarantined", "pending_count",
+        "awaiting_count", "conflict_count", "ambiguous_count",
+        "inspect_error")}
+    summary["quarantined_write_count"] = _watcher_quarantine_count(record)
+    current["principal_change"] = summary
+    history = current.setdefault("principal_changes", [])
+    if isinstance(history, list):
+        history.append(summary)
+        del history[:-WATCHER_PRINCIPAL_HISTORY_LIMIT]
+    if record.get("quarantined"):
+        quarantined = current.setdefault("quarantined_outboxes", [])
+        if isinstance(quarantined, list):
+            quarantined.append(dict(record, status="quarantined"))
+            del quarantined[:-WATCHER_PRINCIPAL_HISTORY_LIMIT]
+    text = _watcher_quarantine_summary_text(current.get("project_id"), record)
+    fingerprint = hashlib.sha256(json.dumps([
+        "principal_change", record.get("from_principal"),
+        record.get("to_principal"), record.get("detected_at"),
+    ]).encode("utf-8")).hexdigest()
+    pending = current.setdefault("pending", [])
+    pending.append({
+        "fingerprint": fingerprint,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "summary": text,
+        "kind": "principal_change",
+        "quarantined_write_count": summary["quarantined_write_count"],
+    })
+    del pending[:-WATCHER_QUEUE_LIMIT]
+
+
+def _watcher_quarantine_overview(entry):
+    """Bounded, secret-free quarantine view for status and lifecycle notices."""
+    rows = entry.get("quarantined_outboxes") if isinstance(entry, dict) \
+        else None
+    active = [row for row in (rows or []) if isinstance(row, dict)
+              and row.get("status", "quarantined") in {
+                  "quarantined", "partially_replayed"}]
+    return {
+        "quarantined_write_count": sum(
+            _watcher_quarantine_count(row) for row in active),
+        "quarantined_outboxes": [{
+            name: row.get(name) for name in (
+                "from_principal", "to_principal", "detected_at",
+                "outbox_directory", "previous_storage_directory",
+                "backup_path", "pending_count", "awaiting_count",
+                "conflict_count", "ambiguous_count", "inspect_error",
+                "mutations", "mutations_omitted", "status")
+        } for row in active],
+    }
+
+
+def _watcher_quarantine_notice(entry):
+    """SessionStart reminder while another principal's writes stay parked.
+
+    The one-time ``principal_change`` FIFO row explains the change at the
+    next boundary; this short reminder keeps an unresolved quarantine visible
+    in every fresh session until a human reviews it.
+    """
+    if not isinstance(entry, dict):
+        return None
+    if any(isinstance(row, dict) and row.get("kind") == "principal_change"
+           for row in entry.get("pending") or []):
+        return None
+    overview = _watcher_quarantine_overview(entry)
+    count = overview["quarantined_write_count"]
+    rows = overview["quarantined_outboxes"]
+    if not rows:
+        return None
+    latest = rows[-1]
+    return {
+        "system_message": "Attacca · %d quarantined offline write(s)" % count,
+        "context": (
+            "ATTACCA QUARANTINED OFFLINE WRITES · %s\n"
+            "- %d write(s) queued while this client acted as human '%s' are "
+            "preserved but were NOT replayed as '%s'. Location: %s.\n"
+            "- Review with `attacca watch status` (quarantined_outboxes). "
+            "Re-issue a reviewed write through the live Attacca tools, or "
+            "replay the reviewed set with `attacca watch quarantine --replay "
+            "--as %s`. Do not assume these writes reached the hosted "
+            "workspace." % (
+                entry.get("project_id"), count,
+                latest.get("from_principal"), latest.get("to_principal"),
+                latest.get("outbox_directory") or
+                latest.get("previous_storage_directory"),
+                latest.get("to_principal"))),
+    }
+
+
 def _watcher_install_sync_snapshot(key, entry, snapshot, previous_identity=None):
     """Atomically seed/rebind the real mirror, then persist its exact scope."""
     protocol, offline, _ = _watcher_sync_modules()
@@ -3032,6 +3989,24 @@ def _watcher_install_sync_snapshot(key, entry, snapshot, previous_identity=None)
         previous_scope = scope
     if previous_visibility is None:
         previous_visibility = visibility
+    principal_change = None
+    if previous_scope["principal_id"] != scope["principal_id"]:
+        # Only reachable through _watcher_fetch_sync_snapshot's credential
+        # check; re-assert the exact invariant here so no other caller can
+        # move cached authority across humans.
+        if any(previous_scope[name] != scope[name] for name in (
+                "server_id", "project_id", "actor_id", "actor_type", "role")):
+            raise RuntimeError(
+                "refusing to move a mirror across server, workspace or AI "
+                "actor while changing the human principal")
+        # The old principal's mirror and outbox live in their own storage
+        # partition and are never opened for replay again. Inspect (and back
+        # up) them before the new principal's mirror is built.
+        principal_change = _watcher_inspect_previous_principal(
+            key, entry, previous_scope, previous_visibility, scope,
+            capabilities)
+        previous_scope = scope
+        previous_visibility = None
     engine = offline.OfflineProjectSync(
         _watcher_state_path().parent / "offline", entry["server_url"],
         previous_scope, _watcher_sync_client_id(entry),
@@ -3041,10 +4016,15 @@ def _watcher_install_sync_snapshot(key, entry, snapshot, previous_identity=None)
         wake_callback=lambda: _watcher_wake_subscription(
             key, "local_write"))
     reset = previous_scope != scope or previous_visibility != visibility
+    reset_reason = "authenticated sync bootstrap" if reset else None
+    if principal_change is not None:
+        reset_reason = (
+            "authenticated human principal changed from %s to %s" % (
+                principal_change["from_principal"],
+                principal_change["to_principal"]))
     try:
         engine.install_snapshot(
-            checked, reset=reset,
-            reset_reason="authenticated sync bootstrap" if reset else None)
+            checked, reset=reset, reset_reason=reset_reason)
     except offline.OfflineVisibilityChangedError:
         # Another client may have replaced the shared on-disk mirror while
         # both this subscription and the fresh hosted snapshot still agree.
@@ -3073,6 +4053,10 @@ def _watcher_install_sync_snapshot(key, entry, snapshot, previous_identity=None)
         if bound and bound != scope["actor_id"]:
             raise RuntimeError("installation binding changed during sync bootstrap")
         _watcher_rebind_delivery_identity(current, scope["actor_id"])
+        if principal_change is not None and (
+                (current.get("sync_scope") or {}).get("principal_id") !=
+                scope["principal_id"]):
+            _watcher_record_principal_change(current, principal_change)
         current.update({
             "canonical_actor_id": scope["actor_id"],
             "actor_role": scope["role"],
@@ -3104,12 +4088,15 @@ def _watcher_install_sync_snapshot(key, entry, snapshot, previous_identity=None)
         current.pop("last_error", None)
         current.pop("last_inbox_error", None)
         current.pop("last_inbox_error_at", None)
+        current.pop("last_identity_recovery_error", None)
+        for name in SYNC_FAILURE_STATE_KEYS:
+            current.pop(name, None)
         _watcher_reclassify_staged_attention(current, checked)
         current["pending"] = [
             row for row in current.get("pending") or []
             if row.get("kind") not in {
                 "authentication_required", "offline_connection_error",
-                "connection_error"}]
+                "connection_error", "sync_failure"}]
 
     _mutate_state(_watcher_state_path(), persist)
     return engine
@@ -3122,7 +4109,10 @@ def _watcher_seed_identity_mirror(status, config, transport=None,
         status, config, runtime=runtime)
     if not entry.get("canonical_actor_id") or not entry.get("actor_role"):
         raise RuntimeError("authenticated MCP identity has not been recorded")
-    snapshot = _watcher_fetch_sync_snapshot(entry, transport=transport)
+    snapshot = _watcher_fetch_sync_snapshot(
+        entry, transport=transport,
+        timeout=LIFECYCLE_SNAPSHOT_TIMEOUT_SECONDS,
+        allow_principal_change=True)
     return _watcher_install_sync_snapshot(key, entry, snapshot)
 
 
@@ -3168,6 +4158,17 @@ def _watcher_activate_identity_sync(status, config, transport=None,
         error = _trim(caught, 240)
         if _authentication_required_error(caught):
             _watcher_queue_auth_required(key, entry, caught, time.time())
+        elif isinstance(caught, (ConnectionError, TimeoutError)):
+            # A lifecycle hook keeps a short budget. A slow (large) first
+            # snapshot is the background watcher's job, which reads it with
+            # a generous timeout; say so instead of claiming an outage.
+            error = _trim(
+                "initial sync snapshot deferred to the background watcher: "
+                "%s" % caught, 240)
+            try:
+                _watcher_wake_subscription(key, "sync_bootstrap_deferred")
+            except Exception:
+                pass
 
     def persist(state):
         current = (state.get("subscriptions") or {}).get(key)
@@ -3213,19 +4214,24 @@ def _watcher_request_headers(entry):
 
 
 def _watcher_inbox_page(entry, mark_read=False,
-                        limit=WATCHER_ATTENTION_PAGE_SIZE, opener=None):
+                        limit=WATCHER_ATTENTION_PAGE_SIZE, opener=None,
+                        through_seq=None):
     """Fetch one actor-private group-inbox page.
 
     The hook first peeks with ``mark_read=False`` and durably stages the exact
     messages.  Only then does it make the acknowledging request.  This closes
     the old crash gap where a remote read cursor could advance before the AI
-    ever received the message.
+    ever received the message.  ``through_seq`` bounds that acknowledgement to
+    what the peek actually scanned, so a message that arrives between the peek
+    and the acknowledgement is never marked read unseen.
     """
     limit = max(1, min(int(limit or WATCHER_ATTENTION_PAGE_SIZE), 500))
     url = "%s/v1/projects/%s/inbox?mark_read=%d&limit=%d" % (
         entry["server_url"].rstrip("/"),
         quote(str(entry["project_id"]), safe=""),
         1 if mark_read else 0, limit)
+    if through_seq is not None:
+        url += "&through_seq=%d" % max(0, int(through_seq))
     request = Request(url, headers=_watcher_request_headers(entry))
     with (opener or urlopen)(
             request,
@@ -3580,16 +4586,32 @@ def _watcher_refresh_inbox_entry(key, entry, opener=None):
             pages += 1
             more = False
             break
+        last_message_seq = max(
+            [int(message.get("seq") or 0) for message in messages] or [0])
+        through = peek.get("scanned_through_seq")
+        try:
+            through = int(through) if through is not None and \
+                not isinstance(through, bool) else None
+        except (TypeError, ValueError):
+            through = None
+        if through is None or through < last_message_seq:
+            through = last_message_seq
         ack = _watcher_inbox_page(
             entry, mark_read=True, limit=WATCHER_ATTENTION_PAGE_SIZE,
-            opener=opener)
+            opener=opener, through_seq=through)
         _watcher_replace_pending_dispositions(key, ack)
+        # Whatever the host reports as acknowledged must be durably staged.
+        # A server that predates ``through_seq`` may have marked read a
+        # message that arrived after the peek; staging it here keeps it
+        # deliverable instead of silently skipped by the next check_inbox.
+        ack_messages = ack.get("messages") if isinstance(ack, dict) else None
+        if isinstance(ack_messages, list) and ack_messages and all(
+                isinstance(message, dict) for message in ack_messages):
+            staged += _watcher_stage_attention(key, ack_messages)
         try:
             ack_cursor = int(ack.get("read_cursor") or 0)
         except (TypeError, ValueError):
             raise RuntimeError("inbox acknowledgement returned an invalid cursor")
-        last_message_seq = max(
-            [int(message.get("seq") or 0) for message in messages] or [0])
         if ack_cursor < last_message_seq:
             raise RuntimeError(
                 "inbox acknowledgement did not reach the durably staged page")
@@ -4181,6 +5203,72 @@ def _watcher_queue_auth_required(key, entry, error, now):
     return queued
 
 
+SYNC_FAILURE_STATE_KEYS = (
+    "sync_failure_code", "sync_failure_count", "sync_failure_at",
+    "sync_failure_retry_seconds", "last_sync_failure_fingerprint",
+)
+
+
+def _sync_failure_backoff_seconds(failures):
+    steps = max(0, int(failures or 0) - 1)
+    return min(SYNC_FAILURE_BACKOFF_START_SECONDS * (2 ** min(steps, 8)),
+               SYNC_FAILURE_BACKOFF_MAX_SECONDS)
+
+
+def _watcher_queue_sync_failure(key, entry, err, now):
+    """Record a reachable-host sync failure with its own bounded back-off."""
+    message = _trim(err, 300)
+    code = str(getattr(err, "failure_code", None) or
+               "sync_response_invalid")[:128]
+    retry = {"seconds": SYNC_FAILURE_BACKOFF_START_SECONDS}
+
+    def mutate(state):
+        current = (state.get("subscriptions") or {}).get(key)
+        if not current:
+            return
+        try:
+            failures = max(0, int(current.get("sync_failure_count") or 0)) + 1
+        except (TypeError, ValueError):
+            failures = 1
+        backoff = _sync_failure_backoff_seconds(failures)
+        retry["seconds"] = backoff
+        current.update({
+            "last_attempt_at": datetime.now(timezone.utc).isoformat(),
+            "last_error": message,
+            "sync_failure_code": code,
+            "sync_failure_count": failures,
+            "sync_failure_at": datetime.now(timezone.utc).isoformat(),
+            "sync_failure_retry_seconds": backoff,
+            "next_poll_at_epoch": now + backoff,
+        })
+        fingerprint = hashlib.sha256(
+            ("sync_failure|" + code).encode("utf-8")).hexdigest()
+        if current.get("last_sync_failure_fingerprint") == fingerprint:
+            return
+        current["last_sync_failure_fingerprint"] = fingerprint
+        pending = current.setdefault("pending", [])
+        pending[:] = [row for row in pending
+                      if row.get("kind") not in {
+                          "sync_failure", "connection_error"}]
+        pending.append({
+            "fingerprint": fingerprint,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "summary": (
+                "ATTACCA SYNC FAILED · HOST REACHABLE · %s\n"
+                "- %s (%s)\n"
+                "- The hosted server answered, so this is neither a network "
+                "outage nor an authentication failure. No cursor or mirror "
+                "was advanced; the watcher retries in %ss with a bounded "
+                "back-off." % (entry.get("project_id"), message, code,
+                               backoff)),
+            "kind": "sync_failure",
+        })
+        del pending[:-WATCHER_QUEUE_LIMIT]
+
+    _mutate_state(_watcher_state_path(), mutate)
+    return retry["seconds"]
+
+
 def _watcher_queue_error(key, entry, err, now, offline_status=None,
                          offline_adapter=None):
     message = _trim(err, 300)
@@ -4420,6 +5508,14 @@ def _watcher_write_markdown_mirror(entry, adapter):
     if not root or not callable(getter):
         return
     try:
+        if _watcher_root_link_state(entry)[0] == "mismatch":
+            # A stale registration (e.g. the parent folder of the linked
+            # checkout) must not write this workspace's views into a folder
+            # that belongs to another workspace or to no workspace at all.
+            return
+    except Exception:
+        return
+    try:
         projection = getter()
         runtime = _load_attacca_runtime(entry.get("plugin_root"))
     except Exception:
@@ -4552,6 +5648,19 @@ def _watcher_tick(key, now=None, delta_loader=None, notifier=None,
             _watcher_queue_auth_required(key, entry, err, now)
             return {"ok": False, "due": True,
                     "authentication_required": True, "offline": False,
+                    "error": str(err), "key": key}
+        if isinstance(err, HostedSyncFailure):
+            # The host answered; its snapshot is unusable. Report exactly
+            # that on a bounded back-off - never "endpoint unavailable" and
+            # never the outage counter.
+            retry = _watcher_queue_sync_failure(key, entry, err, now)
+            return {"ok": False, "due": True, "offline": False,
+                    "host_reachable": True,
+                    "failure_kind": "sync_response_unusable",
+                    "error_code": err.failure_code,
+                    "authentication_required": bool(
+                        entry.get("auth_required")),
+                    "retry_in_seconds": retry,
                     "error": str(err), "key": key}
         if entry.get("auth_required"):
             # The old rejection still blocks cached authority, but a local
@@ -4708,6 +5817,16 @@ def _watcher_tick(key, now=None, delta_loader=None, notifier=None,
                 return {"ok": False, "due": True,
                         "authentication_required": True, "offline": False,
                         "error": str(err), "key": key}
+            if type(err).__name__ == "SyncIdentityChangedError":
+                # The live credential now resolves to another identity scope
+                # (for example a different human principal). Only a fresh,
+                # verified snapshot may rebind it; ask the next due tick for
+                # exactly that instead of repeating the same pull forever.
+                def request_identity_refresh(state_value):
+                    live = (state_value.get("subscriptions") or {}).get(key)
+                    if live:
+                        live["identity_refresh_required"] = True
+                _mutate_state(_watcher_state_path(), request_identity_refresh)
             _watcher_queue_error(
                 key, entry, err, now, offline_status=adapter_status,
                 offline_adapter=adapter)
@@ -4928,6 +6047,11 @@ def _watcher_tick(key, now=None, delta_loader=None, notifier=None,
         # Discard the legacy materialized view after the first successful
         # delta request. Only cursors and concise pending summaries persist.
         live.pop("snapshot", None)
+        if adapter is not None:
+            # A verified mirror is in place, so any earlier reachable-host
+            # snapshot failure has been superseded.
+            for name in SYNC_FAILURE_STATE_KEYS:
+                live.pop(name, None)
         # Room traffic has its own durable FIFO and is never coalesced. This
         # merge is in the same fsynced state transaction as the event cursor,
         # so advancing the cursor cannot lose a message.
@@ -5508,8 +6632,10 @@ def _record_pulse_probe_failure(key, now):
 
 # A8/A9 · rows that must never be dripped 1-2 per turn, and never block Stop.
 WATCHER_ENTITY_KINDS = frozenset({"project_entity_delta"})
+# Prompt-only status rows (never a Stop block). ``sync_failure`` is a
+# reachable-host failure, not an outage, but shares the same delivery rule.
 WATCHER_OUTAGE_KINDS = frozenset({
-    "connection_error", "offline_connection_error"})
+    "connection_error", "offline_connection_error", "sync_failure"})
 
 
 def _watcher_pending_notice(status, config, runtime=None, consume=True,
@@ -5737,6 +6863,15 @@ def _watcher_daemon_loop(plugin_root, nonce, wait=None, clock=None,
             nonce, plugin_root, launch_identity=launch_identity, running=True,
             started_at=datetime.now(timezone.utc).isoformat(),
             heartbeat_at_epoch=clock())
+        try:
+            # Daemon start is one of the explicit repair points: drop
+            # stale-root and duplicate registrations (never one whose outbox
+            # still holds writes) before the first tick polls them.
+            _prune_stale_and_duplicate_subscriptions(source="daemon_start")
+        except Exception as error:
+            _watcher_daemon_log(
+                "startup subscription pruning skipped: %s: %s" % (
+                    type(error).__name__, _trim(error, 200)))
         while True:
             # A concurrent atomic replace of the private state that outlasted
             # the bounded open retry is transient: skip this tick and re-read
@@ -5989,6 +7124,116 @@ def _ensure_background_watcher(status, plugin_root, config, runtime=None):
     key = _register_watcher_subscription(
         status, plugin_root, config, runtime=runtime)
     return _ensure_registered_watcher(key, status["root"], plugin_root)
+
+
+WATCHER_EXPLICIT_REFRESH_MIN_SECONDS = 60
+
+
+def _watcher_refresh_wanted(entry):
+    """A subscription latched on identity/authentication, not on transport.
+
+    Outage and reachable-host sync failures keep their own bounded back-off:
+    ``watch start`` also runs from a per-minute cron, so waking those here
+    would defeat that back-off. A never-verified registration without any
+    recorded failure is due on its own already.
+    """
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("auth_required") or entry.get("identity_refresh_required") \
+            or entry.get("last_identity_recovery_error"):
+        return True
+    if entry.get("sync_failure_code") or \
+            int(entry.get("offline_failure_count") or 0) > 0:
+        return False
+    return bool(entry.get("sync_bootstrap_error"))
+
+
+def _watcher_request_identity_refresh(server_url, now=None):
+    """Make latched subscriptions on one server retry verified sync now.
+
+    ``setup`` and ``watch start`` may have just stored or approved a client
+    credential, or installed a fix. The daemon then re-runs authenticated
+    identity recovery (including the human-principal rebuild) at once instead
+    of waiting out the authentication back-off. Healthy subscriptions and
+    outage/sync-failure back-offs are untouched, and one subscription is woken
+    at most once per minute.
+    """
+    now = time.time() if now is None else float(now)
+    server = _normalized_server_url(server_url)
+    woken = []
+
+    def mutate(state):
+        for key, entry in (state.get("subscriptions") or {}).items():
+            if not isinstance(entry, dict):
+                continue
+            try:
+                same_server = _normalized_server_url(
+                    entry.get("server_url")) == server
+            except Exception:
+                same_server = False
+            if not same_server or not _watcher_refresh_wanted(entry):
+                continue
+            try:
+                last = float(entry.get("identity_refresh_requested_at_epoch")
+                             or 0)
+            except (TypeError, ValueError):
+                last = 0
+            if 0 <= now - last < WATCHER_EXPLICIT_REFRESH_MIN_SECONDS:
+                continue
+            entry.update({
+                "next_poll_at_epoch": 0,
+                "wake_reason": "identity_refresh_requested",
+                "wake_requested_at_epoch": now,
+                "identity_refresh_requested_at_epoch": now,
+            })
+            if entry.get("auth_required"):
+                entry["identity_refresh_required"] = True
+            woken.append(key)
+
+    _mutate_state(_watcher_state_path(), mutate)
+    signalled = False
+    if woken:
+        state = _read_state(_watcher_state_path())
+        daemon = state.get("daemon") or {}
+        wake_signal = getattr(signal, "SIGUSR1", None)
+        if wake_signal is not None and _watcher_process_matches(
+                daemon.get("pid"), daemon.get("nonce")):
+            try:
+                os.kill(int(daemon["pid"]), wake_signal)
+                signalled = True
+            except (OSError, TypeError, ValueError):
+                pass
+    return {"keys": woken, "signalled": signalled}
+
+
+def _explicit_watcher_start(status, plugin_root, config, runtime=None):
+    """``attacca watch start`` / ``setup``: register, repair, then ensure.
+
+    Unlike a lifecycle boundary this is an explicit human action, so it may
+    (1) reuse the existing registration for this checkout and actor instead
+    of adding a duplicate, (2) prune stale-root and duplicate registrations,
+    and (3) make latched subscriptions retry verified identity sync now.
+    """
+    existing = _watcher_matching_subscription(status, config, runtime=runtime)
+    if existing is not None:
+        config = dict(config, actor=existing["actor"])
+    key = _register_watcher_subscription(
+        status, plugin_root, config, runtime=runtime)
+    try:
+        prune = _prune_stale_and_duplicate_subscriptions(source="watch_start")
+    except Exception as error:
+        prune = {"error": _trim(error, 240)}
+    try:
+        refresh = _watcher_request_identity_refresh(config.get("url"))
+    except Exception as error:
+        refresh = {"error": _trim(error, 240)}
+    result = _ensure_registered_watcher(key, status["root"], plugin_root)
+    result.update({
+        "subscription_reused": existing is not None,
+        "subscription_prune": prune,
+        "identity_refresh": refresh,
+    })
+    return result
 
 
 def _valid_saved_watcher_subscriptions(state):
@@ -8242,6 +9487,12 @@ handoff before further writes.
         output = _append_notice(output, terminal_notice)
         output = _append_notice(output, inbox_check_notice)
         output = _append_notices(output, event_name, offline_notices)
+        try:
+            quarantine_notice = _watcher_quarantine_notice(
+                _watcher_subscription_entry(status, config)[1])
+        except Exception:
+            quarantine_notice = None
+        output = _append_notice(output, quarantine_notice)
         output = _append_notice(
             output, _disposition_reconciled_notice(offline_key, snapshot))
         # Append last: _insert_after_rules_banner places the newest notice
@@ -9071,6 +10322,10 @@ def main(argv=None):
     parser.add_argument("--watcher-upgrade", action="store_true")
     parser.add_argument("--watcher-status", action="store_true")
     parser.add_argument("--watcher-stop", action="store_true")
+    parser.add_argument("--watcher-quarantine", action="store_true")
+    parser.add_argument("--quarantine-replay", action="store_true")
+    parser.add_argument("--quarantine-as")
+    parser.add_argument("--quarantine-subscription")
     args = parser.parse_args(argv)
     if args.runtime:
         os.environ["ATTACCA_RUNTIME"] = args.runtime
@@ -9107,6 +10362,12 @@ def main(argv=None):
     if args.watcher_stop:
         print(json.dumps(_stop_background_watcher(), indent=2))
         return 0
+    if args.watcher_quarantine:
+        result = _watcher_quarantine_command(
+            replay=args.quarantine_replay, as_principal=args.quarantine_as,
+            subscription=args.quarantine_subscription)
+        print(json.dumps(result, indent=2))
+        return 0 if result.get("ok") else 2
     if args.watcher_upgrade:
         plugin_root = Path(__file__).resolve().parent.parent
         result = _restart_background_watcher_after_upgrade(plugin_root)
@@ -9120,7 +10381,7 @@ def main(argv=None):
                               "status": status.get("status")}, indent=2))
             return 2
         plugin_root, config = _plugin_and_config()
-        result = _ensure_background_watcher(
+        result = _explicit_watcher_start(
             status, plugin_root, config, runtime=args.runtime)
         print(json.dumps(result, indent=2))
         return 0
