@@ -937,6 +937,16 @@ ownership, and the actor's registered role. The client key never carries the
 AI actor, runtime, or role. Writes return the same payloads (and warnings) as
 the MCP tools.
 
+A coding session started outside a linked checkout has no workspace of its
+own. Its tool calls may still name one with `project`: the installed `connect`
+proxy then selects the actor this installation saved for that workspace during
+setup (same server, runtime, and client installation) and the server checks it
+as usual. It never chooses between several saved actors. With a client key
+installed, a call naming a workspace without exactly one saved actor, or naming
+no workspace, is refused locally with the saved choices and a pointer to
+running setup in the checkout. A client key that reaches
+`/mcp` without an exact actor is refused with `client_key_actor_required`.
+
 Accounts and workspace access are separate. `POST /v1/auth/register` creates a
 non-admin account while the `self_registration` setting is `open` (default
 `off`; `serve --allow-self-registration` opens it at start). A new account has

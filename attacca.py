@@ -181,6 +181,10 @@ class AuthorizationError(AttaccaError):
     """Authenticated account lacks permission for the operation."""
 
 
+class ConnectActorSelectionRequired(AttaccaError):
+    """The connect proxy cannot name one exact saved actor for a tool call."""
+
+
 # ---------------------------------------------------------------------------
 # Small utilities
 # ---------------------------------------------------------------------------
@@ -6234,7 +6238,16 @@ def _resolve_room_mention(conn, project_id, selector, from_body=False):
 
     normalized = None
     if re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,39}", candidate):
-        normalized = normalize_agent_persona(candidate)
+        try:
+            normalized = normalize_agent_persona(candidate)
+        except AttaccaError:
+            # The registration validator refuses reserved words such as
+            # ``default``, ``none`` and ``unassigned``.  No persona can carry
+            # them, so ``@default`` in a code snippet is ordinary prose and an
+            # explicit selector is simply unknown; neither may fail the whole
+            # send with a registration error.
+            if from_body:
+                return None
     matches = []
     if normalized:
         for row in conn.execute(
@@ -16103,9 +16116,24 @@ class AttaccaHandler(BaseHTTPRequestHandler):
                 "/healthz", "/v1/auth/status", "/v1/projects",
                 "/v1/settings"):
             return
-        if method == "GET" and path == "/v1/managed-law" \
-                and principal.get("actor_type") == "agent":
-            return
+        agent_route = path == "/mcp" or (
+            method == "GET" and path == "/v1/managed-law")
+        if agent_route:
+            if principal.get("actor_type") == "agent":
+                return
+            # An AI route reached without an exact registered actor is a
+            # client selection problem (typically a session started outside
+            # a linked checkout), not an attempt at account administration.
+            # Say so precisely instead of falling through to the account and
+            # server-settings refusal below.
+            if str(self.headers.get("X-Attacca-Actor") or "").strip():
+                raise AuthorizationError(
+                    "client_key_actor_required: an AI actor was sent without"
+                    " its workspace (X-Attacca-Project); open a linked"
+                    " checkout or run setup there")
+            raise AuthorizationError(
+                "client_key_actor_required: no AI actor was sent with this"
+                " request; open a linked checkout or run setup there")
         if path == "/v1/projects" and method == "POST":
             return
         if re.match(r"^/v1/projects/[^/]+(?:/|$)", path):
@@ -16132,8 +16160,6 @@ class AttaccaHandler(BaseHTTPRequestHandler):
             raise AuthorizationError(
                 "client_actor_required: project requests need one exact"
                 " registered X-Attacca-Actor")
-        if path == "/mcp" and principal.get("actor_type") == "agent":
-            return
         raise AuthorizationError(
             "client_key_route_denied: client keys cannot manage accounts,"
             " API keys, invitations, authentication enforcement, or server"
@@ -21296,9 +21322,15 @@ def run_connect_proxy(url=None, actor=None, actor_type=None, project=None,
         "project": configured_project or linked_project,
         "link_project": linked_project,
         "binding": None,
+        "binding_routed": False,
         "temporary_actor": None,
         "offline_identity": None,
     }
+    # Hosted MCP sessions are bound to one workspace and actor.  A session
+    # outside a linked checkout may address several workspaces by name, so
+    # keep each one's already initialized hosted session (and its Drift Guard
+    # state) instead of re-initializing on every switch.
+    routed_sessions = {}
     actor_hint = actor or os.environ.get(ENV_ACTOR)
     runtime_hint = normalize_agent_runtime(actor=actor_hint)
     device_id = load_device_id()
@@ -21315,7 +21347,102 @@ def run_connect_proxy(url=None, actor=None, actor_type=None, project=None,
         state["session"] = None
         state["remote_initialized"] = False
 
-    def refresh_binding():
+    def unlinked_selection_text(endpoint, runtime, named, actors, options):
+        listed = "; ".join(
+            "%s (%s)" % (project_id, ", ".join(project_actors))
+            for project_id, project_actors in options.items())
+        choices = (
+            "Workspaces with a saved AI actor for this installation: %s." %
+            listed if listed else
+            "This installation has no saved AI actor for any workspace on "
+            "%s." % endpoint.rstrip("/"))
+        link = (
+            "To link a checkout, open it and run Attacca setup there "
+            "(Claude/Kimi: /attacca:setup; Codex: $attacca:setup); a linked "
+            "checkout selects its own actor.")
+        lead = ("Attacca actor selection required: this session is not in "
+                "a linked checkout")
+        if not named:
+            return ("%s, so each tool call must name its workspace in "
+                    "`project`. %s %s" % (lead, choices, link))
+        if len(actors) > 1:
+            return (
+                "%s, and this installation has %d saved %s AI actors for "
+                "workspace '%s' (%s). Attacca never guesses between actors. "
+                "%s" % (lead, len(actors), runtime, named,
+                        ", ".join(actors), link))
+        return ("%s, and this installation has no saved %s AI actor for "
+                "workspace '%s'. %s %s" % (lead, runtime, named, choices,
+                                           link))
+
+    def unlinked_tool_route(message, endpoint, runtime, client_instance):
+        """Select the exact saved actor for the workspace a call names.
+
+        Only a session with no linked or configured workspace is routed.  The
+        actor comes from this installation's saved machine binding for that
+        workspace, exactly as a linked checkout would select it; the server
+        still verifies its registration, owner, and role on every request.
+        """
+        if configured_project or state.get("link_project") is not None:
+            return None
+        if not isinstance(message, dict) \
+                or message.get("method") != "tools/call":
+            return None
+        params = message.get("params")
+        arguments = params.get("arguments") \
+            if isinstance(params, dict) else None
+        named = arguments.get("project") \
+            if isinstance(arguments, dict) else None
+        named = named.strip() if isinstance(named, str) else ""
+        if not named and state.get("project"):
+            # This process already selected a workspace (for example an
+            # identity chosen by agent_register); keep using it.
+            return None
+        temporary = state.get("temporary_actor")
+        if named and temporary:
+            parsed = parse_canonical_agent_id(temporary, named)
+            if parsed and parsed["runtime"] == runtime:
+                return {"project": named, "actor_id": temporary}
+        try:
+            options = machine_actor_bindings_for_client(
+                endpoint, runtime, client_instance=client_instance)
+        except AttaccaError as error:
+            raise ConnectActorSelectionRequired(
+                "Attacca actor selection required: this session is not in "
+                "a linked checkout and the saved actor selections in the "
+                "machine Attacca config cannot be read (%s). Open the "
+                "checkout and run Attacca setup there." % error) from None
+        actors = options.get(named, []) if named else []
+        if len(actors) == 1:
+            return {"project": named, "actor_id": actors[0]}
+        if len(actors) <= 1 and not load_api_token(
+                endpoint, runtime=runtime, project_id=named or None):
+            # Without a client credential the request is a pre-
+            # authentication compatibility call; leave actor selection to
+            # the existing header/checkout behavior.
+            return None
+        raise ConnectActorSelectionRequired(unlinked_selection_text(
+            endpoint, runtime, named, actors, options))
+
+    def switch_hosted_session(binding, routed):
+        """Keep one hosted session per routed workspace/actor binding."""
+        previous = state.get("binding")
+        if previous is not None and binding != previous:
+            if state.get("binding_routed") and state["session"] \
+                    and state["remote_initialized"]:
+                routed_sessions.pop(previous, None)
+                routed_sessions[previous] = state["session"]
+                while len(routed_sessions) > 8:
+                    routed_sessions.pop(next(iter(routed_sessions)))
+            reset_remote()
+            cached = routed_sessions.pop(binding, None) if routed else None
+            if cached:
+                state["session"] = cached
+                state["remote_initialized"] = True
+        state["binding"] = binding
+        state["binding_routed"] = bool(routed)
+
+    def refresh_binding(message=None):
         """Resolve one coherent URL/project/credential request generation."""
         nonlocal offline_session
         endpoint = initial_url if explicit_url else configured_server_url()
@@ -21345,40 +21472,49 @@ def run_connect_proxy(url=None, actor=None, actor_type=None, project=None,
             actor=requested_actor or actor_hint)
         current_device = load_device_id()
         client_instance = load_client_instance_id(resolved_runtime)
-        saved_actor = None
-        if state.get("project"):
-            saved = machine_actor_binding_get(
-                endpoint, state["project"], resolved_runtime,
-                client_instance=client_instance)
-            saved_actor = saved.get("actor_id") if saved else None
-        actor_id = (state.get("temporary_actor") or saved_actor or
-                    qualify_actor(requested_actor, owner=owner))
-        atype = actor_type or os.environ.get(ENV_ACTOR_TYPE)
+        routed = unlinked_tool_route(
+            message, endpoint, resolved_runtime, client_instance)
+        request_project = routed["project"] if routed \
+            else state.get("project")
+        if routed:
+            actor_id = routed["actor_id"]
+            atype = "agent"
+        else:
+            saved_actor = None
+            if state.get("project"):
+                saved = machine_actor_binding_get(
+                    endpoint, state["project"], resolved_runtime,
+                    client_instance=client_instance)
+                saved_actor = saved.get("actor_id") if saved else None
+            actor_id = (state.get("temporary_actor") or saved_actor or
+                        qualify_actor(requested_actor, owner=owner))
+            atype = actor_type or os.environ.get(ENV_ACTOR_TYPE)
         resolved_runtime = normalize_agent_runtime(
             resolved_runtime, actor_id)
         require_usable_terminal_credential(
             endpoint, runtime=resolved_runtime,
-            project_id=state["project"], actor_id=actor_id)
+            project_id=request_project, actor_id=actor_id)
         token = load_api_token(
             endpoint, runtime=resolved_runtime,
-            project_id=state["project"], actor_id=actor_id)
+            project_id=request_project, actor_id=actor_id)
         token_fingerprint = hashlib.sha256(token.encode("utf-8")).hexdigest() \
             if token else None
-        binding = (endpoint, state.get("project"), actor_id, atype,
+        binding = (endpoint, request_project, actor_id, atype,
                    current_device, client_instance, token_fingerprint)
-        if state.get("binding") is not None and binding != state["binding"]:
-            reset_remote()
-        state["binding"] = binding
+        switch_hosted_session(binding, routed)
         offline_identity = (
-            endpoint, state.get("project"), actor_id, resolved_runtime,
+            endpoint, request_project, actor_id, resolved_runtime,
             current_device)
         if state.get("offline_identity") != offline_identity:
             state["offline_identity"] = offline_identity
+            project_getter = (lambda value=request_project: value) \
+                if routed else (lambda: state.get("project"))
             offline_session = OfflineProxySession(
-                endpoint, lambda: state.get("project"), root, actor_id,
+                endpoint, project_getter, root, actor_id,
                 resolved_runtime, current_device)
         return {
-            "url": endpoint, "project": state.get("project"),
+            "url": endpoint, "project": request_project,
+            "routed": bool(routed),
             "owner": owner, "actor_id": actor_id, "actor_type": atype,
             "runtime": resolved_runtime, "token": token,
             "device_id": current_device,
@@ -21455,7 +21591,9 @@ def run_connect_proxy(url=None, actor=None, actor_type=None, project=None,
                 if sid:
                     state["session"] = sid
                 resolved_project = resp.headers.get("X-Attacca-Project")
-                if resolved_project:
+                # A routed call names its own workspace; it must not become
+                # the implicit workspace of later calls that name none.
+                if resolved_project and not context.get("routed"):
                     state["project"] = resolved_project
                 return resp.status, resp.read()
         except urllib.error.HTTPError as err:
@@ -21752,7 +21890,7 @@ def run_connect_proxy(url=None, actor=None, actor_type=None, project=None,
 
         sent = {"tool_request": False}
         try:
-            context = refresh_binding()
+            context = refresh_binding(message)
             ensure_autostart(context)
             failure = ensure_remote_initialized(context)
             if failure:
@@ -21779,6 +21917,12 @@ def run_connect_proxy(url=None, actor=None, actor_type=None, project=None,
             apply_identity_selection(message, decoded, context)
             apply_live_receipts(decoded)
             return decoded if msg_id is not None else None
+        except ConnectActorSelectionRequired as error:
+            # Nothing left this process: the call names no single saved
+            # actor, so it is refused locally rather than sent anonymously
+            # or queued for a guessed identity.
+            return protocol_error(
+                message, str(error), category="actor_selection_required")
         except AuthenticationError as error:
             latch_auth(401)
             context = {
@@ -22172,6 +22316,54 @@ def machine_actor_binding_get(server_url, project_id, runtime,
     result = dict(raw)
     result.update({"binding_key": key, "config_path": str(path)})
     return result
+
+
+def machine_actor_bindings_for_client(server_url, runtime,
+                                      client_instance=None, home=None):
+    """Return ``{workspace: [actor, ...]}`` saved for one installed client.
+
+    A session started outside a linked checkout has no workspace of its own,
+    so the connect proxy resolves the workspace a tool call names from these
+    saved selections, or names them when it cannot.  Only entries for the
+    same normalized server, normalized runtime, and client installation are
+    returned, and only canonical actors of that workspace and runtime.  Every
+    distinct actor is kept: more than one for a workspace is an ambiguity the
+    caller must refuse, never a choice it may make.
+    """
+    runtime = normalize_agent_runtime(runtime)
+    client_instance = _binding_client_instance(
+        runtime, client_instance=client_instance, home=home)
+    server = _normalize_hosted_server_url(server_url)
+    machine, _path = _read_machine_config(home)
+    raw = machine.get("actor_bindings") or {}
+    if not isinstance(raw, dict):
+        raise AttaccaError(
+            "machine Attacca config actor_bindings must be an object")
+    found = {}
+    for record in raw.values():
+        if not isinstance(record, dict):
+            continue
+        project_id = str(record.get("project_id") or "").strip()
+        if not project_id or str(record.get("client_instance") or "") \
+                .strip() != client_instance:
+            continue
+        try:
+            if _normalize_hosted_server_url(record.get("server_url")) \
+                    != server:
+                continue
+        except AttaccaError:
+            continue
+        if normalize_agent_runtime(record.get("runtime")) != runtime:
+            continue
+        actor_id = str(record.get("actor_id") or "").strip()
+        parsed = parse_canonical_agent_id(actor_id, project_id)
+        if not parsed or parsed["runtime"] != runtime:
+            continue
+        actors = found.setdefault(project_id, [])
+        if actor_id not in actors:
+            actors.append(actor_id)
+    return {project: sorted(actors)
+            for project, actors in sorted(found.items())}
 
 
 def machine_actor_binding_set(server_url, project_id, runtime, actor_id,

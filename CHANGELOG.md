@@ -23,6 +23,17 @@ Git tags in this repository, so versions are dated by their bump commit.
   permanent identity. Ambiguous allocation outcomes stop for verification.
 - Include live access policy in setup discovery and clarify that hosted
   status database paths are server-side, not evidence of a local fallback.
+- Let a client-key session started outside a linked checkout use tools that
+  name a workspace: the connect proxy sends the actor this installation saved
+  for that workspace. Missing or ambiguous selections are refused locally with
+  the saved choices and setup guidance instead of being sent without an actor.
+- Refuse a client key that reaches `/mcp` or the managed-law route without an
+  exact AI actor with `client_key_actor_required`, not the account and
+  server-settings refusal.
+- Treat `@default`, `@none`, and `@unassigned` in room messages as text. A
+  message quoting them no longer fails with "persona must be a distinct name";
+  an explicit mention naming them is an unknown mention. Registration still
+  refuses those names.
 
 ### Added
 
