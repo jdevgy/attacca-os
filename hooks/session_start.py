@@ -6817,6 +6817,33 @@ def _watcher_daemon_log(message):
         pass
 
 
+def _rearm_latched_subscriptions(source="daemon_start"):
+    """Make every authentication/identity-latched subscription due now.
+
+    Only scheduling changes: the next tick still has to prove the identity
+    with a valid credential before any latch is cleared.
+    """
+    rearmed = []
+
+    def mutate(state):
+        for key, current in (state.get("subscriptions") or {}).items():
+            if not isinstance(current, dict):
+                continue
+            if not (current.get("auth_required") or
+                    current.get("identity_refresh_required") or
+                    current.get("sync_bootstrap_error")):
+                continue
+            current["identity_refresh_required"] = True
+            current["next_poll_at_epoch"] = 0
+            rearmed.append(key)
+
+    _mutate_state(_watcher_state_path(), mutate)
+    if rearmed:
+        _watcher_daemon_log("%s: retrying %d latched subscription(s) now" % (
+            source, len(rearmed)))
+    return rearmed
+
+
 def _watcher_daemon_loop(plugin_root, nonce, wait=None, clock=None,
                          max_ticks=None, offline_factory=None,
                          remote_factory=None, launch_identity=None):
@@ -6871,6 +6898,15 @@ def _watcher_daemon_loop(plugin_root, nonce, wait=None, clock=None,
         except Exception as error:
             _watcher_daemon_log(
                 "startup subscription pruning skipped: %s: %s" % (
+                    type(error).__name__, _trim(error, 200)))
+        try:
+            # A (re)started daemon usually runs new code or follows a server
+            # restart: retry every latched subscription now instead of waiting
+            # out the back-off the previous code scheduled.
+            _rearm_latched_subscriptions(source="daemon_start")
+        except Exception as error:
+            _watcher_daemon_log(
+                "startup re-arm of latched subscriptions skipped: %s: %s" % (
                     type(error).__name__, _trim(error, 200)))
         while True:
             # A concurrent atomic replace of the private state that outlasted
