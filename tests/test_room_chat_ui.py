@@ -195,19 +195,22 @@ class RoomChatUiTests(unittest.TestCase):
     # -- structure: lazy loading, live refresh, composer -------------------
 
     def test_room_loads_one_page_then_older_pages_lazily(self) -> None:
-        self.assertIn('id="room-older-sentinel"', self.script)
-        self.assertIn("new IntersectionObserver(", self.script)
-        self.assertIn("loadOlderRoomMessages()", self.script)
-        self.assertIn('data-action="room-load-older"', self.script)
-        self.assertIn("roomHistoryPath(roomOlderOffset(chat))", self.script)
+        # The messenger opens a conversation with one small newest page and
+        # loads older pages only when the reader scrolls up.
+        self.assertIn("const MSGR_PAGE = 30;", self.script)
+        self.assertIn("new IntersectionObserver(", self.between("function msgrObserveOlder()", "function msgrRenderPane()"))
+        older = self.between("async function msgrLoadOlder()", "async function msgrPoll(")
+        self.assertIn("msgrOlderOffset(source.messages)", older)
+        self.assertIn('insertAdjacentHTML("afterbegin"', older)
+        self.assertIn("feed.scrollTop = feed.scrollHeight - before", older)
+        # The whole-panel load no longer downloads room history at all.
         loader = self.between("async function loadProjectData(", "function startPoller()")
-        self.assertIn("room: roomHistoryPath()", loader)
-        path = self.between("function roomHistoryPath(offset = 0)", "function currentRoomScope()")
-        self.assertIn("conversation: state.roomConversation, q: state.roomFilter", path)
+        self.assertNotIn("room/history", loader)
+        self.assertNotIn("roomHistoryPath()", loader)
+        self.assertIn("/inbox?mark_read=0&limit=20&detail=full", loader)
         # The browser never asks for more than one server page at a time.
         self.assertNotIn("limit=1000", self.script)
         self.assertNotIn("limit=500", self.script)
-
     def test_search_is_debounced_server_side_and_resets_the_window(self) -> None:
         self.assertIn("const ROOM_SEARCH_DEBOUNCE_MS = 300;", self.script)
         queue = self.between("function queueRoomSearch(value)", "async function applyRoomSearch(")
@@ -223,22 +226,18 @@ class RoomChatUiTests(unittest.TestCase):
     def test_live_refresh_patches_instead_of_rebuilding_the_composer(self) -> None:
         render = self.between("function render({ force = false", "function renderOverview()")
         self.assertIn('if (state.view === "room")', render)
-        self.assertIn("renderRoomView({ force })", render)
-        view = self.between("function renderRoomView(", "function autoGrowComposer(")
-        self.assertIn("patchRoomView(model)", view)
-        self.assertIn("captureRoomFocus()", view)
-        self.assertIn("restoreRoomFocus(focus)", view)
-        patch = self.between("function patchRoomView(model)", "function renderRoomView(")
-        self.assertNotIn("room-composer", patch)
-        self.assertNotIn("room-search", patch)
-        # Draft and composer options live in state, so even a full rebuild
-        # restores them.
-        self.assertIn("${h(state.roomDraft)}</textarea>", self.script)
-        self.assertIn("state.roomDraft = event.target.value", self.script)
-        self.assertIn("state.roomCompose[name] = event.target.value", self.script)
+        self.assertIn("renderMessenger()", render)
+        mount = self.between("function renderMessenger()", "function msgrNavigate(")
+        # Mounted once per workspace; later renders only patch the list and
+        # rebuild the pane only when another conversation is opened.
+        self.assertIn("root.dataset.project !== state.projectId", mount)
+        self.assertIn("msgrRenderList();", mount)
+        self.assertIn("if (msgr.renderedPane !== msgr.open) msgrRenderPane();", mount)
+        # Drafts live per conversation in state, so even a rebuild keeps them.
+        self.assertIn("msgr.drafts[msgr.open] || \"\"", self.script)
+        self.assertIn("if (msgr.open) msgr.drafts[msgr.open] = event.target.value", self.script)
         self.assertIn("ROOM_LIVE_REFRESH_MS", self.script)
-        self.assertIn('id="room-new-pill"', self.script)
-
+        self.assertIn('id="msgr-newpill"', self.script)
     def test_composer_keeps_every_send_option_and_safety_rule(self) -> None:
         composer = self.between("function roomComposerHtml(model)", "function roomMessageBySeq(")
         for marker in ('id="room-body"', 'name="body"', 'id="room-type"', 'name="msg_type"',
@@ -292,24 +291,15 @@ class RoomChatUiTests(unittest.TestCase):
         self.assertIn("fitRoomToShortScreen()", view)
 
     def test_live_refresh_probes_before_downloading_the_page(self) -> None:
-        live = self.between("async function refreshRoomLive(", "async function loadOlderRoomMessages(")
-        self.assertIn("roomProbePath()", live)
-        self.assertIn("roomProbeUnchanged(probe, state.data.room)", live)
-        self.assertIn("ROOM_FULL_REFRESH_EVERY", live)
-        probe = self.between("function roomProbePath()", "function roomProbeUnchanged(")
-        self.assertIn('detail: "compact"', probe)
-        self.assertIn('limit: "1"', probe)
-        unchanged = self.between("function roomProbeUnchanged(", "const ROOM_FULL_REFRESH_EVERY")
-        self.node(unchanged + r"""
-          const page = {latest_seq: 9, total: 3, unfiltered_total: 4};
-          assert.equal(roomProbeUnchanged({...page}, page), true);
-          assert.equal(roomProbeUnchanged({...page, latest_seq: 10}, page), false);
-          assert.equal(roomProbeUnchanged({...page, total: 2}, page), false);
-          assert.equal(roomProbeUnchanged(null, page), false);
-        """)
+        poll = self.between("async function msgrPoll(", "async function msgrRefreshPreviews(")
+        self.assertIn('limit: 1, detail: "compact", known: conv.latestSeq', poll)
+        self.assertIn("if (!(latest > conv.latestSeq)) return;", poll)
+        self.assertIn("Math.min(MSGR_MAX_NEW, count + 2)", poll)
+        self.assertIn('insertAdjacentHTML("beforeend"', poll)
         poller = self.between("function startPoller()", "function pageHead(")
-        self.assertIn('state.view === "room" && (roomViewSkips = (roomViewSkips + 1) % 4) !== 0', poller)
-
+        self.assertIn("setInterval(msgrTick, ROOM_LIVE_REFRESH_MS)", poller)
+        # The whole-panel reload is paused while the messenger is open.
+        self.assertIn('if (state.view === "room") return;', poller)
     def test_username_patterns_are_valid_unicode_sets_regexes(self) -> None:
         # Chrome compiles pattern="" with the v flag: a bare trailing "-" in a
         # class is a syntax error that silently disables the check.
@@ -437,3 +427,34 @@ class RoomChatUiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_messenger_helpers(self) -> None:
+        self.node(self.block("TESTABLE_MESSENGER_HELPERS") + r"""
+          assert.equal(msgrConversationFromHash("#room"), null);
+          assert.equal(msgrConversationFromHash("#room&c=local"), "local");
+          assert.equal(msgrConversationFromHash("#room&c=" + encodeURIComponent("wav-admin")), "wav-admin");
+          assert.equal(msgrConversationFromHash("#tasks&c=local"), null);
+          assert.equal(msgrHash(null), "#room");
+          assert.equal(msgrConversationFromHash(msgrHash("a b&c")), "a b&c");
+          const m = seq => ({seq});
+          assert.deepEqual(msgrMerge([m(5), m(3)], [m(4), m(5), m(9)]).map(x => x.seq), [3, 4, 5, 9]);
+          assert.equal(msgrOlderOffset([m(1), m(2), m(3)]), 3);
+          assert.equal(msgrOlderOffset(undefined), 0);
+          assert.equal(msgrUnseen(10, 9), true);
+          assert.equal(msgrUnseen(10, 10), false);
+          assert.equal(msgrUnseen(0, undefined), false);
+          const key = (o) => ({key: "Enter", shiftKey: false, ctrlKey: false, metaKey: false, isComposing: false, ...o});
+          assert.equal(msgrEnterSends(key({}), false), true);
+          assert.equal(msgrEnterSends(key({shiftKey: true}), false), false);
+          assert.equal(msgrEnterSends(key({}), true), false);
+          assert.equal(msgrEnterSends(key({ctrlKey: true}), true), true);
+          assert.equal(msgrEnterSends(key({isComposing: true}), false), false);
+          assert.equal(msgrEnterSends(key({key: "a"}), false), false);
+        """)
+
+    def test_messenger_escapes_message_text(self) -> None:
+        html = self.between("function msgrMessageHtml(", "function msgrMessagesHtml(")
+        self.assertIn("highlightRoomText(message.body, query)", html)
+        self.assertIn("decorateRoomMentions(escapeRoomHtml(message.body))", html)
+        rows = self.between("function msgrRowsHtml()", "function msgrListHeadHtml()")
+        self.assertIn("${h(text)}", rows)

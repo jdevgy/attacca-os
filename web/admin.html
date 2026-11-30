@@ -662,6 +662,114 @@
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
     }
+    /* Messenger: conversation list + one open conversation. */
+    main:has(> #msgr) { padding-top: 14px; padding-bottom: 14px; }
+    .msgr { display: grid; grid-template-columns: minmax(250px, 330px) minmax(0, 1fr); height: calc(100vh - var(--chrome-h, 72px) - 28px); height: calc(100dvh - var(--chrome-h, 72px) - 28px); min-height: 420px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); overflow: hidden; }
+    .msgr-list { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-right: 1px solid var(--line); background: #0d1210; }
+    .msgr-list-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 52px; padding: 10px 14px 6px; }
+    .msgr-list-head strong { font-size: 18px; }
+    .msgr-filter { padding: 0 12px 8px; }
+    .msgr-filter input, .msgr-searchbar input { width: 100%; min-height: 38px; padding: 0 14px; border: 1px solid var(--line); border-radius: 999px; color: var(--ink); background: var(--panel-2); font: inherit; font-size: 14px; }
+    .msgr-rows { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 2px 6px 10px; }
+    .msgr-row { display: flex; gap: 10px; width: 100%; padding: 10px; border: 0; border-radius: 12px; color: inherit; background: transparent; text-align: left; font: inherit; cursor: pointer; }
+    .msgr-row:hover { background: var(--panel-2); }
+    .msgr-row.active { background: var(--panel-3); }
+    .msgr-row.denied { opacity: .6; }
+    .msgr-row-avatar { flex: 0 0 auto; display: grid; place-items: center; width: 42px; height: 42px; border-radius: 50%; color: #0b0f0d; background: hsl(var(--hue, 150) 55% 72%); font-weight: 700; }
+    .msgr-row-avatar.local { background: var(--green); }
+    .msgr-row-main { display: flex; flex: 1 1 auto; flex-direction: column; gap: 3px; min-width: 0; }
+    .msgr-row-top { display: flex; justify-content: space-between; gap: 8px; min-width: 0; }
+    .msgr-row-top strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .msgr-row-top time { flex: 0 0 auto; color: var(--faint); font-size: 11px; }
+    .msgr-row-sub { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--muted); font-size: 13px; }
+    .msgr-row-text { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .msgr-row-rel { flex: 0 0 auto; padding: 0 6px; border: 1px solid var(--line); border-radius: 999px; font-size: 10px; letter-spacing: .04em; text-transform: uppercase; }
+    .msgr-row.unseen .msgr-row-text { color: var(--ink); font-weight: 600; }
+    .msgr-row-dot { flex: 0 0 auto; width: 9px; height: 9px; border-radius: 50%; background: var(--green-strong); }
+    .msgr-pending-toggle { display: flex; align-items: center; gap: 8px; width: calc(100% - 24px); margin: 0 12px 8px; padding: 8px 10px; border: 1px solid rgba(243,199,117,.35); border-radius: 10px; color: var(--amber); background: rgba(243,199,117,.06); font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+    .msgr-pending-body { max-height: 45vh; margin: 0 12px 8px; padding: 10px; overflow: auto; border: 1px solid var(--line); border-radius: 10px; }
+    .msgr-pane { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+    .msgr-placeholder { display: grid; justify-items: center; gap: 6px; margin: auto; color: var(--muted); text-align: center; }
+    .msgr-placeholder-mark { color: var(--faint); font-size: 34px; }
+    .msgr-head { display: flex; align-items: center; gap: 10px; min-height: 60px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+    .msgr-title { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; }
+    .msgr-title strong, .msgr-title span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .msgr-title span { color: var(--muted); font-size: 12px; }
+    .msgr-icon, .msgr-back { flex: 0 0 auto; width: 40px; height: 40px; border: 1px solid var(--line); border-radius: 50%; color: var(--ink); background: var(--panel-2); font: inherit; font-size: 18px; cursor: pointer; }
+    .msgr-back { display: none; font-size: 24px; line-height: 1; }
+    .msgr-icon.on { border-color: var(--green-strong); color: var(--green); }
+    .msgr-searchbar { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+    .msgr-searchbar span { flex: 0 0 auto; }
+    .msgr-feed { flex: 1 1 auto; min-height: 0; padding: 4px 14px 14px; overflow-x: hidden; overflow-y: auto; overscroll-behavior: contain; }
+    .msgr-older { display: flex; justify-content: center; min-height: 30px; padding: 6px 0; font-size: 12px; }
+    .msgr-empty { padding: 30px 12px; color: var(--muted); text-align: center; }
+    .mm-day { display: flex; justify-content: center; margin: 14px 0 6px; }
+    .mm-day span { padding: 3px 10px; border-radius: 999px; color: var(--muted); background: var(--panel-2); font-size: 11px; }
+    .mm-row { display: flex; align-items: flex-start; gap: 8px; }
+    .mm.mine .mm-row { flex-direction: row-reverse; }
+    .mm-avatar { flex: 0 0 auto; display: grid; place-items: center; width: 32px; height: 32px; margin-top: 22px; border-radius: 50%; color: #0b0f0d; background: hsl(var(--hue, 270) 55% 75%); font-size: 13px; font-weight: 700; }
+    .mm.human .mm-avatar { background: var(--green); }
+    .mm-gap { flex: 0 0 32px; }
+    .mm.mine .mm-gap { flex-basis: 0; }
+    .mm-main { display: flex; flex-direction: column; align-items: flex-start; min-width: 0; max-width: min(720px, 80%); }
+    .mm.mine .mm-main { align-items: flex-end; }
+    .mm-meta { display: flex; align-items: baseline; gap: 6px; margin: 10px 2px 3px; font-size: 12px; }
+    .mm-name { color: hsl(var(--hue, 270) 70% 80%); font-weight: 700; }
+    .mm.human .mm-name { color: var(--green); }
+    .mm.mine .mm-name { color: var(--muted); }
+    .mm-tag { padding: 0 5px; border: 1px solid var(--line); border-radius: 6px; color: var(--faint); font-size: 10px; }
+    .mm-meta time { color: var(--faint); font-size: 11px; }
+    .mm-bubble { max-width: 100%; padding: 8px 12px; border: 1px solid var(--line); border-radius: 4px 16px 16px 16px; background: var(--panel-2); line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .mm.cont .mm-bubble { margin-top: 3px; border-radius: 16px; }
+    .mm.ai .mm-bubble { border-color: rgba(200,169,255,.16); background: rgba(200,169,255,.05); }
+    .mm.mine .mm-bubble { border-color: rgba(99,215,147,.3); border-radius: 16px 4px 16px 16px; background: rgba(99,215,147,.12); }
+    .mm.mine.cont .mm-bubble { border-radius: 16px; }
+    .mm.attention .mm-bubble { box-shadow: inset 3px 0 0 var(--amber); }
+    .mm-reply { margin-bottom: 5px; padding: 3px 8px; overflow: hidden; border-left: 2px solid var(--line-strong); color: var(--muted); font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
+    .mm-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+    .mm-actions { display: none; align-items: center; gap: 4px; margin-top: 3px; font-size: 11px; }
+    .mm-actions button { padding: 2px 9px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); background: var(--panel); font: inherit; font-size: 11px; cursor: pointer; }
+    .mm.show-actions .mm-actions { display: flex; }
+    @media (hover: hover) { .mm:hover .mm-actions { display: flex; } }
+    .msgr-newpill { position: absolute; bottom: 86px; left: 50%; z-index: 2; padding: 6px 14px; border: 0; border-radius: 999px; color: #0b0f0d; background: var(--green); font: inherit; font-size: 12px; font-weight: 700; transform: translateX(-50%); cursor: pointer; }
+    .msgr-composer { padding: 8px 12px 12px; border-top: 1px solid var(--line); background: var(--panel); }
+    .msgr-compose-row { display: flex; align-items: flex-end; gap: 8px; }
+    .msgr-compose-row textarea { flex: 1 1 auto; min-width: 0; min-height: 42px; max-height: 40vh; padding: 10px 14px; border: 1px solid var(--line); border-radius: 21px; color: var(--ink); background: var(--panel-2); font: inherit; font-size: 15px; line-height: 1.4; resize: none; }
+    .msgr-compose-row textarea:focus { outline: none; border-color: var(--line-strong); }
+    .msgr-plus, .msgr-send { flex: 0 0 auto; width: 42px; height: 42px; border-radius: 50%; font: inherit; font-size: 18px; cursor: pointer; }
+    .msgr-plus { border: 1px solid var(--line); color: var(--muted); background: var(--panel-2); }
+    .msgr-send { border: 0; color: #0b0f0d; background: var(--green); }
+    .msgr-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 8px; }
+    .msgr-options label { display: flex; flex-direction: column; gap: 3px; min-width: 0; color: var(--muted); font-size: 11px; }
+    .msgr-options input, .msgr-options select { min-width: 0; min-height: 36px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); background: var(--panel-2); font: inherit; font-size: 14px; }
+    .msgr-replying { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; padding: 6px 10px; border-left: 3px solid var(--green-strong); border-radius: 6px; color: var(--muted); background: var(--panel-2); font-size: 12px; }
+    .msgr-replying span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    .msgr-replying button { border: 0; color: var(--muted); background: none; cursor: pointer; }
+    .msgr-status { color: var(--muted); font-size: 12px; }
+    .msgr-status:not(:empty) { margin-top: 4px; }
+    .msgr-status.error { color: var(--red); }
+    .msgr-denied { padding: 12px 14px; border-top: 1px solid var(--line); color: var(--red); font-size: 13px; }
+    .linklike { padding: 0; border: 0; color: var(--green); background: none; font: inherit; text-decoration: underline; cursor: pointer; }
+    @media (max-width: 780px) {
+      main:has(> #msgr) { padding: 0; }
+      body:has(.msgr.is-open) .topbar { display: none; }
+      .msgr { grid-template-columns: minmax(0, 1fr); height: calc(100vh - var(--chrome-h, 120px)); height: calc(100dvh - var(--chrome-h, 120px)); min-height: 0; border: 0; border-radius: 0; }
+      .msgr .msgr-pane { display: none; }
+      .msgr.is-open .msgr-list { display: none; }
+      .msgr.is-open .msgr-pane { display: flex; }
+      .msgr-list { border-right: 0; }
+      .msgr-back { display: grid; place-items: center; }
+      .msgr-head { min-height: 56px; padding: 8px 10px; }
+      .msgr-feed { padding: 4px 10px 10px; }
+      .mm-main { max-width: 86%; }
+      .mm-avatar { width: 28px; height: 28px; }
+      .mm-gap { flex-basis: 28px; }
+      .msgr-composer { padding: 8px 10px calc(10px + env(safe-area-inset-bottom)); }
+      .msgr-compose-row textarea, .msgr-filter input, .msgr-searchbar input, .msgr-options input, .msgr-options select { font-size: 16px; }
+      .msgr-options { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+      .msgr-options label:last-child { grid-column: 1 / -1; }
+      .msgr-newpill { bottom: 80px; }
+    }
   </style>
 </head>
 <body>
@@ -678,7 +786,7 @@
         <button type="button" data-view="overview"><span class="nav-icon">⌁</span>Overview</button>
         <button type="button" data-view="workspaces"><span class="nav-icon">◇</span>Workspaces</button>
         <button type="button" data-view="tasks"><span class="nav-icon">✓</span>Tasks</button>
-        <button type="button" data-view="room"><span class="nav-icon">◌</span>Room / Inbox <span id="nav-unread" class="badge" hidden></span></button>
+        <button type="button" data-view="room"><span class="nav-icon">◌</span>Messages <span id="nav-unread" class="badge" hidden></span></button>
         <button type="button" data-view="rules"><span class="nav-icon">§</span>Core Rules <span id="nav-rules" class="badge">0</span></button>
         <button type="button" data-view="context"><span class="nav-icon">❑</span>Cloud Context</button>
         <button type="button" data-view="network"><span class="nav-icon">⇄</span>AI Network</button>
@@ -2144,7 +2252,8 @@
         const dot = $("#server-dot");
         dot.className = `dot ${state.health?.ok ? "online" : state.health ? "offline" : ""}`;
         $("#server-label").textContent = state.health?.ok ? `Server ${state.health.version}` : state.health ? "Server unavailable" : "Checking server…";
-        const unread = inboxUnreadTotal(state.data.inbox || {});
+        const unread = state.view === "room" && state.msgr?.project === state.projectId &&
+          Number.isFinite(state.msgr?.unread) ? state.msgr.unread : inboxUnreadTotal(state.data.inbox || {});
         const unreadBadge = $("#nav-unread");
         unreadBadge.hidden = !unread;
         unreadBadge.textContent = unread ? Number(unread).toLocaleString() : "";
@@ -2680,8 +2789,7 @@
             bridges: pathFor(`/bridges${listQuery("bridges", { q: state.bridgeSearch })}`),
             bridgeOptions: pathFor("/bridges?options=1"),
             tasks: pathFor(`/tasks${listQuery("tasks", { q: state.taskSearch, status: state.taskFilter, detail: "full" })}`),
-            inbox: pathFor(`/inbox?mark_read=0&limit=${PANEL_PAGE_SIZE}&detail=full`),
-            room: roomHistoryPath(),
+            inbox: pathFor(`/inbox?mark_read=0&limit=20&detail=full`),
             decisions: pathFor(`/decisions${listQuery("decisions", {
               q: state.decisionSearch, status: state.decisionFilter
             })}`),
@@ -2796,17 +2904,13 @@
         clearInterval(state.poller);
         clearInterval(state.roomPoller);
         if (!state.prefs.autoRefresh) return;
-        state.roomPoller = setInterval(() => {
-          if (state.view !== "room" || !state.projectId || document.hidden) return;
-          refreshRoomLive();
-        }, ROOM_LIVE_REFRESH_MS);
+        state.roomPoller = setInterval(msgrTick, ROOM_LIVE_REFRESH_MS);
         const delay = Math.max(5, Math.min(300, Number(state.prefs.refreshSeconds) || 15)) * 1000;
-        let roomViewSkips = 0;
         state.poller = setInterval(() => {
           if (!state.projectId || document.hidden || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "")) return;
-          // The open room already has its own live refresh; the full panel
-          // reload (every card's data) runs at a quarter of the rate there.
-          if (state.view === "room" && (roomViewSkips = (roomViewSkips + 1) % 4) !== 0) return;
+          // The messenger polls only what it shows; the whole-panel reload
+          // (every card's data) is paused while it is open.
+          if (state.view === "room") return;
           loadProjectData({ quiet: true });
         }, delay);
       }
@@ -2865,11 +2969,12 @@
         }[state.view];
         try {
           if (state.view === "room") {
-            const replaced = renderRoomView({ force });
+            const replaced = renderMessenger();
             updateChrome();
             return replaced;
           }
           if (state.roomObserver) { state.roomObserver.disconnect(); state.roomObserver = null; }
+          if (state.msgrObserver) { state.msgrObserver.disconnect(); state.msgrObserver = null; }
           const html = renderer();
           const key = `${state.projectId || "none"}:${state.view}`;
           if (!shouldReplaceRender(state.renderedKey, state.renderedHtml, key, html, force)) {
@@ -3332,6 +3437,725 @@
           options.unshift(`<option value="${h(selected)}" selected>${h(String(selected).slice(0, 16))}</option>`);
         }
         return `<option value="">No reply</option>${options.join("")}`;
+      }
+
+      // ---- Messenger ---------------------------------------------------
+      // Conversation list -> one conversation -> back, like a messenger app.
+      // Each conversation loads only its newest page, then older pages as
+      // you scroll up; it stays cached in memory so going back in is
+      // instant, and a one-message probe is the only live poll.
+      // TESTABLE_MESSENGER_HELPERS:BEGIN
+      const MSGR_PAGE = 30;
+      const MSGR_MAX_NEW = 60;
+
+      function msgrConversationFromHash(hash) {
+        const raw = String(hash || "").replace(/^#/, "");
+        const [view, ...parts] = raw.split("&");
+        if (view !== "room") return null;
+        const conversation = new URLSearchParams(parts.join("&")).get("c");
+        return conversation ? conversation : null;
+      }
+
+      function msgrHash(conversation) {
+        return conversation ? `#room&c=${encodeURIComponent(conversation)}` : "#room";
+      }
+
+      // Server pages are newest-first; the client keeps one ascending list.
+      function msgrMerge(existing, incoming) {
+        const bySeq = new Map();
+        for (const message of existing || []) if (Number(message?.seq)) bySeq.set(Number(message.seq), message);
+        for (const message of incoming || []) if (Number(message?.seq)) bySeq.set(Number(message.seq), message);
+        return [...bySeq.values()].sort((left, right) => Number(left.seq) - Number(right.seq));
+      }
+
+      // Room history is append-only and served newest-first, so the held
+      // messages are always the newest contiguous block and the next older
+      // page starts at their count. Unmerged new arrivals only shift that
+      // window newer: overlap (deduplicated by seq), never a gap.
+      function msgrOlderOffset(messages) {
+        return (messages || []).length;
+      }
+
+      function msgrUnseen(latestSeq, seenSeq) {
+        return Number(latestSeq) > 0 && Number(latestSeq) > (Number(seenSeq) || 0);
+      }
+
+      function msgrEnterSends(event, coarsePointer) {
+        if (event.key !== "Enter" || event.isComposing) return false;
+        if (event.ctrlKey || event.metaKey) return true;
+        return !event.shiftKey && !coarsePointer;
+      }
+      // TESTABLE_MESSENGER_HELPERS:END
+
+      const MSGR_SEEN_KEY = "attacca.messenger.seen.v1";
+
+      function msgrState() {
+        if (!state.msgr || state.msgr.project !== state.projectId) {
+          let seen = {};
+          try { seen = JSON.parse(localStorage.getItem(MSGR_SEEN_KEY) || "{}")?.[state.projectId] || {}; }
+          catch (_) { seen = {}; }
+          state.msgr = {
+            project: state.projectId, open: null, convs: {}, previews: {}, seen,
+            filter: "", drafts: {}, replies: {}, search: null, searchOpen: false,
+            unread: null, pendingTotal: 0, pendingOpen: false, pendingLoaded: false,
+            optionsOpen: false, compose: { msg_type: "chat", task_id: "", mentions: "" },
+            sending: false, pushed: false, previewAt: 0, inboxAt: 0, ticks: 0,
+            renderedPane: null
+          };
+        }
+        return state.msgr;
+      }
+
+      function msgrMarkSeen(conversation, seq) {
+        const msgr = msgrState();
+        if (!(Number(seq) > (Number(msgr.seen[conversation]) || 0))) return;
+        msgr.seen[conversation] = Number(seq);
+        try {
+          const all = JSON.parse(localStorage.getItem(MSGR_SEEN_KEY) || "{}") || {};
+          all[state.projectId] = msgr.seen;
+          localStorage.setItem(MSGR_SEEN_KEY, JSON.stringify(all));
+        } catch (_) { /* private mode: dots just reappear next visit */ }
+      }
+
+      function msgrName(id) {
+        const raw = String(state.projects.find(item => item.project_id === id)?.name || id || "Workspace");
+        if (!/[-_]/.test(raw)) return raw;
+        return raw.replace(/[-_]+/g, " ").replace(/\s+/g, " ").trim()
+          .replace(/(^|\s)([a-z])/g, (_, gap, letter) => gap + letter.toUpperCase());
+      }
+
+      function msgrConversations() {
+        const bridges = state.data.bridgeOptions?.bridges || state.data.bridges?.bridges || [];
+        const list = [{ id: "local", name: msgrName(state.projectId), sub: "Workspace room", relation: "local", denied: false }];
+        for (const bridge of bridges) {
+          if (!bridge?.with || list.some(item => item.id === bridge.with)) continue;
+          list.push({ id: bridge.with, name: msgrName(bridge.with),
+            sub: `${bridge.relation || "connected"} · inter-project`, relation: bridge.relation || "connected",
+            denied: bridge.can_participate === false });
+        }
+        return list;
+      }
+
+      function msgrConversation(id) {
+        return msgrConversations().find(item => item.id === id) ||
+          { id, name: msgrName(id), sub: "inter-project", relation: "connected", denied: false, unknown: true };
+      }
+
+      function msgrConv(id) {
+        const msgr = msgrState();
+        if (!msgr.convs[id]) {
+          msgr.convs[id] = { messages: [], total: 0, latestSeq: 0, hasOlder: false, loaded: false,
+            loading: false, loadingOlder: false, error: "", olderError: "", atBottom: true,
+            scrollTop: null, newCount: 0 };
+        }
+        return msgr.convs[id];
+      }
+
+      function msgrHistoryPath(conversation, { limit = MSGR_PAGE, offset = 0, detail = "full", q = "", known = null } = {}) {
+        const params = new URLSearchParams({ conversation, limit: String(limit),
+          offset: String(Math.max(0, Number(offset) || 0)), sort: "newest", detail });
+        if (q) params.set("q", q);
+        if (known != null) params.set("known_latest_seq", String(known));
+        return pathFor(`/room/history?${params}`);
+      }
+
+      function msgrIsMine(message) {
+        return [message.actor, message.ledger_actor].includes(state.prefs.actor) &&
+          String(message.actor_type || "").toLowerCase() === String(state.prefs.actorType || "").toLowerCase();
+      }
+
+      function msgrMessageHtml(message, previous, { query = "", byEvent = null } = {}) {
+        const seq = Number(message.seq) || 0;
+        const sender = roomSender(message);
+        const mine = msgrIsMine(message);
+        const at = Date.parse(message.at);
+        const previousAt = previous ? Date.parse(previous.at) : NaN;
+        const dayChanged = !previous || !Number.isFinite(at) || !Number.isFinite(previousAt) ||
+          new Date(previousAt).toDateString() !== new Date(at).toDateString();
+        const continued = !dayChanged && !query && roomContinues(previous, message);
+        const kind = sender.human ? "human" : sender.type === "system" ? "system" : "ai";
+        const attention = Boolean(message.addressed_to_you && !message.broadcast_to_everyone && !mine);
+        const chips = [];
+        if (message.msg_type && message.msg_type !== "chat") chips.push(statusBadge(message.msg_type));
+        if (attention) chips.push(`<span class="chip attention">your attention</span>`);
+        if (message.task_id) chips.push(`<span class="chip">${h(message.task_id)}</span>`);
+        if (message.mentions?.length) chips.push(`<span class="chip">→ ${h(message.mentions.map(actorDisplay).join(", "))}</span>`);
+        if (message.origin_project) chips.push(`<span class="chip">from ${h(msgrName(message.origin_project))}</span>`);
+        const disposition = dispositionChip(message);
+        if (disposition) chips.push(disposition);
+        const target = message.reply_to && byEvent ? byEvent.get(message.reply_to) : null;
+        const replyRef = message.reply_to
+          ? `<div class="mm-reply">↩ ${target ? `<strong>${h(roomSender(target).name)}</strong> ${h(String(target.body || "").slice(0, 120))}` : "reply"}</div>` : "";
+        const body = query ? highlightRoomText(message.body, query)
+          : decorateRoomMentions(escapeRoomHtml(message.body));
+        const tag = sender.human ? "Human" : sender.type === "system" ? "System" : "AI";
+        const classes = ["mm", kind, mine ? "mine" : "", continued ? "cont" : "", attention ? "attention" : ""].filter(Boolean).join(" ");
+        return `<article class="${classes}" data-seq="${h(seq)}" style="--hue:${roomActorHue(message.actor)}">${dayChanged ? `<div class="mm-day"><span>${h(roomDayLabel(message.at))}</span></div>` : ""}<div class="mm-row">${continued || mine ? `<span class="mm-gap"></span>` : `<div class="mm-avatar" aria-hidden="true">${h(roomInitial(sender.name))}</div>`}<div class="mm-main">${continued ? "" : `<div class="mm-meta"><span class="mm-name" title="${h(sender.full)}">${mine ? "You" : h(sender.name)}</span>${mine ? "" : `<span class="mm-tag">${tag}</span>`}<time class="msg-time" datetime="${h(message.at)}" title="${h(fmtTime(message.at))}">${h(roomTimeLabel(message.at))}</time></div>`}<div class="mm-bubble">${replyRef}${body}</div>${chips.length ? `<div class="mm-chips">${chips.join("")}</div>` : ""}<div class="mm-actions"><button type="button" data-action="msgr-reply" data-seq="${h(seq)}">Reply</button><button type="button" data-action="msgr-copy" data-seq="${h(seq)}">Copy</button><span class="faint">#${h(seq)}</span></div></div></div></article>`;
+      }
+
+      function msgrMessagesHtml(messages, { query = "", before = null } = {}) {
+        const byEvent = new Map((messages || []).filter(message => message.event_id).map(message => [message.event_id, message]));
+        let previous = before;
+        return (messages || []).map(message => {
+          const html = msgrMessageHtml(message, previous, { query, byEvent });
+          previous = message;
+          return html;
+        }).join("");
+      }
+
+      function msgrRowsHtml() {
+        const msgr = msgrState();
+        const filter = msgr.filter.trim().toLowerCase();
+        const rows = msgrConversations().filter(item => !filter ||
+          `${item.name} ${item.id} ${item.sub}`.toLowerCase().includes(filter));
+        if (!rows.length) return `<div class="msgr-empty">No conversations match “${h(msgr.filter)}”.</div>`;
+        return rows.map(item => {
+          const preview = msgr.previews[item.id];
+          const last = preview?.message;
+          const unseen = !item.denied && msgrUnseen(preview?.latestSeq, msgr.seen[item.id]);
+          const who = last ? (msgrIsMine(last) ? "You" : roomSender(last).name) : "";
+          const text = item.denied ? "Access denied by participation policy"
+            : last ? `${who}: ${String(last.body || "").replace(/\s+/g, " ").slice(0, 90)}`
+            : preview ? "No messages yet" : "…";
+          return `<button type="button" class="msgr-row ${msgr.open === item.id ? "active" : ""} ${unseen ? "unseen" : ""} ${item.denied ? "denied" : ""}" data-action="msgr-open" data-conversation="${h(item.id)}"><span class="msgr-row-avatar ${item.id === "local" ? "local" : ""}" style="--hue:${roomActorHue(item.id)}" aria-hidden="true">${item.id === "local" ? "#" : h(roomInitial(item.name))}</span><span class="msgr-row-main"><span class="msgr-row-top"><strong>${h(item.name)}</strong>${last ? `<time class="msg-time" datetime="${h(last.at)}">${h(roomTimeLabel(last.at))}</time>` : ""}</span><span class="msgr-row-sub">${item.id === "local" ? "" : `<span class="msgr-row-rel">${h(item.relation)}</span>`}<span class="msgr-row-text">${h(text)}</span>${unseen ? `<span class="msgr-row-dot" aria-label="new messages"></span>` : ""}</span></span></button>`;
+        }).join("");
+      }
+
+      function msgrListHeadHtml() {
+        const msgr = msgrState();
+        const unread = Number(msgr.unread);
+        const unreadHtml = Number.isFinite(unread) && unread > 0
+          ? `<button class="button quiet small" type="button" data-action="msgr-mark-read" title="Mark every room message read">${h(unread.toLocaleString())} unread · mark read</button>`
+          : Number.isFinite(unread) ? `<span class="badge fresh">caught up</span>` : "";
+        const pending = Number(msgr.pendingTotal) || 0;
+        const pendingHtml = pending
+          ? `<button type="button" class="msgr-pending-toggle" data-action="msgr-pending" aria-expanded="${msgr.pendingOpen ? "true" : "false"}"><span class="chat-pending-dot" aria-hidden="true"></span>${h(pending.toLocaleString())} need${pending === 1 ? "s" : ""} your response <span aria-hidden="true">${msgr.pendingOpen ? "▴" : "▾"}</span></button>${msgr.pendingOpen ? `<div class="msgr-pending-body">${msgr.pendingLoaded ? renderPendingDispositions(state.data.inbox || {}) || `<div class="msgr-empty">Nothing pending.</div>` : `<div class="msgr-empty">Loading…</div>`}</div>` : ""}`
+          : "";
+        return { unreadHtml, pendingHtml };
+      }
+
+      function msgrPaneHtml() {
+        const msgr = msgrState();
+        if (!msgr.open) {
+          return `<div class="msgr-placeholder"><div class="msgr-placeholder-mark">◌</div><strong>Pick a conversation</strong><span>Messages load as you scroll — newest first.</span></div>`;
+        }
+        const item = msgrConversation(msgr.open);
+        const conv = msgrConv(msgr.open);
+        const reply = msgr.replies[msgr.open];
+        const replyTarget = reply ? conv.messages.find(message => message.event_id === reply) : null;
+        const types = ["chat", "directive", "claim", "handoff", "challenge", "decision", "approval", "status", "system"];
+        const composer = item.denied
+          ? `<div class="msgr-denied">${h(attributionText(state.prefs.actor, state.prefs.actorType, state.prefs.owner))} cannot read or send here: ${h(msgrName(state.projectId))}'s participation policy denies it. Change it in <button class="linklike" type="button" data-view="network">AI Network</button>.</div>`
+          : `<form class="msgr-composer" data-form="msgr-send" autocomplete="off" novalidate>
+              <div class="msgr-replying" ${reply ? "" : "hidden"}><span>Replying to ${replyTarget ? `<strong>${h(roomSender(replyTarget).name)}</strong> · ${h(String(replyTarget.body || "").slice(0, 80))}` : "a message"}</span><button type="button" data-action="msgr-clear-reply" aria-label="Cancel reply">✕</button></div>
+              <div class="msgr-options" ${msgr.optionsOpen ? "" : "hidden"}>
+                <label>Type<select name="msg_type">${types.map(type => `<option ${type === msgr.compose.msg_type ? "selected" : ""}>${type}</option>`).join("")}</select></label>
+                <label>Task<input name="task_id" placeholder="T-13" value="${h(msgr.compose.task_id)}"></label>
+                <label>Mention<input name="mentions" placeholder="@Gibbs" value="${h(msgr.compose.mentions)}" autocapitalize="none" spellcheck="false"></label>
+              </div>
+              <div class="msgr-compose-row"><button type="button" class="msgr-plus" data-action="msgr-options" aria-expanded="${msgr.optionsOpen ? "true" : "false"}" title="Type, task, mention">+</button><textarea id="msgr-body" name="body" rows="1" placeholder="Message ${h(item.name)}…" enterkeyhint="${matchMedia("(pointer: coarse)").matches ? "enter" : "send"}">${h(msgr.drafts[msgr.open] || "")}</textarea><button class="msgr-send" type="submit" aria-label="Send">➤</button></div>
+              <div class="msgr-status" id="msgr-status" role="status"></div>
+            </form>`;
+        const searching = msgr.searchOpen;
+        return `<header class="msgr-head">
+            <button type="button" class="msgr-back" data-action="msgr-back" aria-label="Back to conversations">‹</button>
+            <span class="msgr-row-avatar ${item.id === "local" ? "local" : ""}" style="--hue:${roomActorHue(item.id)}" aria-hidden="true">${item.id === "local" ? "#" : h(roomInitial(item.name))}</span>
+            <div class="msgr-title"><strong>${h(item.name)}</strong><span id="msgr-subtitle">${h(item.sub)}${conv.total ? ` · ${h(Number(conv.total).toLocaleString())} messages` : ""}</span></div>
+            <button type="button" class="msgr-icon ${searching ? "on" : ""}" data-action="msgr-search-toggle" aria-label="Search this conversation" title="Search (/)">⌕</button>
+          </header>
+          <div class="msgr-searchbar" ${searching ? "" : "hidden"}><input id="msgr-search" type="search" placeholder="Search ${h(item.name)}…" value="${h(msgr.search?.q || "")}" autocomplete="off"><span id="msgr-search-status" class="faint small"></span></div>
+          <div class="msgr-feed" id="msgr-feed" role="log" aria-label="${h(item.name)} messages" tabindex="0">
+            <div class="msgr-older" id="msgr-older"></div>
+            <div id="msgr-msgs"></div>
+          </div>
+          <button type="button" class="msgr-newpill" id="msgr-newpill" data-action="msgr-bottom" hidden></button>
+          ${composer}`;
+      }
+
+      function msgrShellHtml() {
+        const msgr = msgrState();
+        const head = msgrListHeadHtml();
+        return `<h1 class="sr-only">Messages</h1><section class="msgr ${msgr.open ? "is-open" : ""}" id="msgr" data-project="${h(state.projectId)}">
+          <aside class="msgr-list" aria-label="Conversations">
+            <div class="msgr-list-head"><strong>Messages</strong><span id="msgr-unread">${head.unreadHtml}</span></div>
+            <div class="msgr-filter"><input id="msgr-filter" type="search" placeholder="Search conversations" value="${h(msgr.filter)}" autocomplete="off"></div>
+            <div id="msgr-pending">${head.pendingHtml}</div>
+            <nav class="msgr-rows" id="msgr-rows">${msgrRowsHtml()}</nav>
+          </aside>
+          <div class="msgr-pane" id="msgr-pane"></div>
+        </section>`;
+      }
+
+      function msgrSetHtml(node, html) {
+        if (node && node.__html !== html) { node.innerHTML = html; node.__html = html; }
+      }
+
+      function msgrRenderList() {
+        const head = msgrListHeadHtml();
+        msgrSetHtml($("#msgr-unread"), head.unreadHtml);
+        const pending = $("#msgr-pending");
+        if (pending && !pending.contains(document.activeElement)) msgrSetHtml(pending, head.pendingHtml);
+        msgrSetHtml($("#msgr-rows"), msgrRowsHtml());
+      }
+
+      function msgrFeedState() {
+        const feed = $("#msgr-feed");
+        if (!feed) return null;
+        return { feed, atBottom: feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60 };
+      }
+
+      function msgrSaveScroll() {
+        const msgr = msgrState();
+        const current = msgrFeedState();
+        if (!current || !msgr.renderedPane) return;
+        const conv = msgrConv(msgr.renderedPane);
+        conv.atBottom = current.atBottom;
+        conv.scrollTop = current.feed.scrollTop;
+      }
+
+      function msgrOlderHtml(conv, search) {
+        const source = search || conv;
+        if (source.loadingOlder) return `<span class="faint">Loading older…</span>`;
+        if (source.olderError) return `<button class="button quiet small" type="button" data-action="msgr-older">Retry loading older</button>`;
+        if (source.hasOlder) return `<button class="button quiet small" type="button" data-action="msgr-older">Load older</button>`;
+        if (search) return source.loaded ? `<span class="faint">${h(Number(source.total).toLocaleString())} match${source.total === 1 ? "" : "es"} · start of results</span>` : "";
+        return source.loaded ? `<span class="faint">Start of the conversation</span>` : "";
+      }
+
+      function msgrRenderFeed({ toBottom = false } = {}) {
+        const msgr = msgrState();
+        const feed = $("#msgr-feed");
+        if (!feed || !msgr.open) return;
+        const conv = msgrConv(msgr.open);
+        const item = msgrConversation(msgr.open);
+        const search = msgr.searchOpen && msgr.search?.q ? msgr.search : null;
+        const list = $("#msgr-msgs", feed);
+        let html;
+        if (item.denied) html = `<div class="msgr-empty">Messages are hidden by this workspace's participation policy.</div>`;
+        else if (search) html = search.loaded ? (search.messages.length ? msgrMessagesHtml(search.messages, { query: search.q }) : `<div class="msgr-empty">No messages match “${h(search.q)}”.</div>`) : `<div class="msgr-empty">Searching…</div>`;
+        else if (!conv.loaded) html = conv.error ? `<div class="msgr-empty">Could not load: ${h(conv.error)} <button class="button quiet small" type="button" data-action="msgr-retry">Retry</button></div>` : `<div class="msgr-empty">Loading messages…</div>`;
+        else html = conv.messages.length ? msgrMessagesHtml(conv.messages) : `<div class="msgr-empty">No messages yet — say hello below.</div>`;
+        list.innerHTML = html;
+        $("#msgr-older", feed).innerHTML = item.denied ? "" : msgrOlderHtml(conv, search);
+        const subtitle = $("#msgr-subtitle");
+        if (subtitle) subtitle.textContent = `${item.sub}${conv.total ? ` · ${Number(conv.total).toLocaleString()} messages` : ""}`;
+        if (search) {
+          const status = $("#msgr-search-status");
+          if (status) status.textContent = search.loaded ? `${Number(search.total).toLocaleString()} match${search.total === 1 ? "" : "es"}` : "";
+        }
+        if (toBottom || (!search && conv.atBottom) || conv.scrollTop == null) feed.scrollTop = feed.scrollHeight;
+        else feed.scrollTop = conv.scrollTop;
+        msgrObserveOlder();
+      }
+
+      function msgrObserveOlder() {
+        if (state.msgrObserver) { state.msgrObserver.disconnect(); state.msgrObserver = null; }
+        const feed = $("#msgr-feed");
+        const sentinel = $("#msgr-older");
+        if (!feed || !sentinel || typeof IntersectionObserver !== "function") return;
+        const observer = new IntersectionObserver(entries => {
+          if (entries.some(entry => entry.isIntersecting)) msgrLoadOlder();
+        }, { root: feed, rootMargin: "400px 0px 0px 0px" });
+        state.msgrObserver = observer;
+        requestAnimationFrame(() => { if (state.msgrObserver === observer) observer.observe(sentinel); });
+      }
+
+      function msgrRenderPane() {
+        const msgr = msgrState();
+        const pane = $("#msgr-pane");
+        if (!pane) return;
+        msgrSaveScroll();
+        pane.innerHTML = msgrPaneHtml();
+        msgr.renderedPane = msgr.open;
+        $("#msgr")?.classList.toggle("is-open", Boolean(msgr.open));
+        if (!msgr.open) return;
+        msgrRenderFeed();
+        msgrPinToBottom();
+        msgrUpdatePill();
+        autoGrowComposer($("#msgr-body"));
+        const conv = msgrConv(msgr.open);
+        if (!conv.loaded && !conv.loading) msgrLoadNewest(msgr.open);
+        else msgrPoll({ force: true });
+        if (conv.latestSeq) msgrMarkSeen(msgr.open, conv.latestSeq);
+        if (!matchMedia("(pointer: coarse)").matches) $("#msgr-body")?.focus({ preventScroll: true });
+      }
+
+      // Late reflow (fonts, wrapping, the composer growing) must not leave a
+      // conversation that was at the newest message scrolled a bit above it.
+      function msgrPinToBottom() {
+        if (state.msgrResize) { state.msgrResize.disconnect(); state.msgrResize = null; }
+        const feed = $("#msgr-feed");
+        const list = $("#msgr-msgs");
+        if (!feed || !list || typeof ResizeObserver !== "function") return;
+        const observer = new ResizeObserver(() => {
+          const msgr = state.msgr;
+          if (!msgr?.open || (msgr.searchOpen && msgr.search?.q)) return;
+          const conv = msgrConv(msgr.open);
+          if (conv.atBottom && !conv.loadingOlder) feed.scrollTop = feed.scrollHeight;
+        });
+        observer.observe(list);
+        observer.observe(feed);
+        state.msgrResize = observer;
+      }
+
+      function msgrUpdatePill() {
+        const msgr = msgrState();
+        const pill = $("#msgr-newpill");
+        if (!pill || !msgr.open) return;
+        const count = Number(msgrConv(msgr.open).newCount) || 0;
+        pill.hidden = count <= 0;
+        pill.textContent = `↓ ${count.toLocaleString()} new message${count === 1 ? "" : "s"}`;
+      }
+
+      // Called by render(): mounts once, then only patches the list/pane.
+      function renderMessenger() {
+        const msgr = msgrState();
+        msgr.open = msgrConversationFromHash(location.hash);
+        measureRoomChrome();
+        const root = $("#msgr", content);
+        if (!root || root.dataset.project !== state.projectId) {
+          if (state.roomObserver) { state.roomObserver.disconnect(); state.roomObserver = null; }
+          content.innerHTML = msgrShellHtml();
+          state.renderedKey = `${state.projectId || "none"}:room`;
+          state.renderedHtml = null;
+          msgr.renderedPane = undefined;
+          msgrRenderPane();
+          msgrRefreshPreviews();
+          msgrRefreshInbox();
+          return true;
+        }
+        msgrRenderList();
+        if (msgr.renderedPane !== msgr.open) msgrRenderPane();
+        return false;
+      }
+
+      function msgrNavigate(conversation) {
+        const msgr = msgrState();
+        msgrSaveScroll();
+        if (conversation) {
+          history.pushState(null, "", msgrHash(conversation));
+          msgr.pushed = true;
+        } else if (msgr.pushed && msgrConversationFromHash(location.hash)) {
+          msgr.pushed = false;
+          history.back();
+          return;
+        } else {
+          history.replaceState(null, "", "#room");
+        }
+        msgr.searchOpen = false;
+        msgr.search = null;
+        msgr.optionsOpen = false;
+        renderMessenger();
+      }
+
+      async function msgrLoadNewest(id) {
+        const msgr = msgrState();
+        const conv = msgrConv(id);
+        if (msgrConversation(id).denied) { conv.loaded = true; return; }
+        conv.loading = true;
+        conv.error = "";
+        try {
+          const page = await api(msgrHistoryPath(id));
+          if (state.msgr !== msgr) return;
+          conv.messages = msgrMerge([], page.messages || []);
+          conv.total = Number(page.total) || conv.messages.length;
+          conv.latestSeq = Number(page.latest_seq) || conv.messages.at(-1)?.seq || 0;
+          conv.hasOlder = Boolean(page.has_more);
+          conv.loaded = true;
+          conv.atBottom = true;
+          conv.scrollTop = null;
+          conv.newCount = 0;
+          msgr.previews[id] = { message: conv.messages.at(-1) || null, latestSeq: conv.latestSeq };
+        } catch (error) {
+          conv.error = error.message || String(error);
+        } finally {
+          conv.loading = false;
+        }
+        if (msgr.open === id && state.view === "room") {
+          msgrRenderFeed({ toBottom: true });
+          msgrMarkSeen(id, conv.latestSeq);
+          msgrRenderList();
+        }
+      }
+
+      async function msgrLoadOlder() {
+        const msgr = msgrState();
+        const id = msgr.open;
+        if (!id) return;
+        const conv = msgrConv(id);
+        const search = msgr.searchOpen && msgr.search?.q ? msgr.search : null;
+        const source = search || conv;
+        if (!source.loaded || source.loadingOlder || !source.hasOlder) return;
+        source.loadingOlder = true;
+        source.olderError = "";
+        const older = $("#msgr-older");
+        if (older) older.innerHTML = msgrOlderHtml(conv, search);
+        try {
+          const page = await api(msgrHistoryPath(id, { offset: msgrOlderOffset(source.messages), q: search?.q || "" }));
+          if (state.msgr !== msgr || msgr.open !== id || (search && msgr.search !== search)) return;
+          const feed = $("#msgr-feed");
+          const before = feed ? feed.scrollHeight - feed.scrollTop : 0;
+          const known = new Set(source.messages.map(message => Number(message.seq)));
+          const fresh = msgrMerge([], (page.messages || []).filter(message => !known.has(Number(message.seq))));
+          source.messages = msgrMerge(source.messages, fresh);
+          source.hasOlder = Boolean(page.has_more) && fresh.length > 0;
+          if (search) source.total = Number(page.total) || source.total;
+          source.loadingOlder = false;
+          if (feed && fresh.length) {
+            // Prepend only the new nodes, then re-render the old first node
+            // (its day divider / grouping may change), keeping the view still.
+            const list = $("#msgr-msgs", feed);
+            const firstOld = list.querySelector(":scope > article.mm");
+            list.insertAdjacentHTML("afterbegin", msgrMessagesHtml(fresh, { query: search?.q || "" }));
+            if (firstOld) {
+              const previous = fresh.at(-1);
+              const message = source.messages.find(item => Number(item.seq) === Number(firstOld.dataset.seq));
+              if (message) firstOld.outerHTML = msgrMessageHtml(message, previous, { query: search?.q || "" });
+            }
+            feed.scrollTop = feed.scrollHeight - before;
+          }
+          if (older) older.innerHTML = msgrOlderHtml(conv, search);
+        } catch (error) {
+          source.loadingOlder = false;
+          source.olderError = error.message || String(error);
+          if (older) older.innerHTML = msgrOlderHtml(conv, search);
+        }
+      }
+
+      // One compact message tells whether anything changed; only then the
+      // new messages (at most one page) are downloaded and appended.
+      async function msgrPoll({ force = false } = {}) {
+        const msgr = msgrState();
+        const id = msgr.open;
+        if (!id || state.view !== "room" || msgr.polling) return;
+        const conv = msgrConv(id);
+        if (!conv.loaded || msgrConversation(id).denied) return;
+        msgr.polling = true;
+        try {
+          const probe = await api(msgrHistoryPath(id, { limit: 1, detail: "compact", known: conv.latestSeq }));
+          if (state.msgr !== msgr || msgr.open !== id) return;
+          const latest = Number(probe.latest_seq) || 0;
+          conv.total = Number(probe.total) || conv.total;
+          if (!(latest > conv.latestSeq) && !force) return;
+          if (!(latest > conv.latestSeq)) return;
+          const count = Number(probe.new_count) || 1;
+          if (count > MSGR_MAX_NEW) { conv.loaded = false; await msgrLoadNewest(id); return; }
+          const page = await api(msgrHistoryPath(id, { limit: Math.min(MSGR_MAX_NEW, count + 2) }));
+          if (state.msgr !== msgr || msgr.open !== id) return;
+          const lastKnown = conv.messages.at(-1) || null;
+          const fresh = msgrMerge([], (page.messages || []).filter(message => Number(message.seq) > (Number(lastKnown?.seq) || 0)));
+          conv.messages = msgrMerge(conv.messages, page.messages || []);
+          conv.latestSeq = Math.max(latest, Number(page.latest_seq) || 0);
+          conv.total = Number(page.total) || conv.total;
+          msgr.previews[id] = { message: conv.messages.at(-1) || null, latestSeq: conv.latestSeq };
+          const searching = msgr.searchOpen && msgr.search?.q;
+          const view = msgrFeedState();
+          if (!searching && view && fresh.length) {
+            const list = $("#msgr-msgs", view.feed);
+            if (!lastKnown) list.innerHTML = "";
+            list.insertAdjacentHTML("beforeend", msgrMessagesHtml(fresh, { before: lastKnown }));
+            const mine = fresh.some(msgrIsMine);
+            if (view.atBottom || mine) {
+              view.feed.scrollTop = view.feed.scrollHeight;
+              conv.newCount = 0;
+              msgrMarkSeen(id, conv.latestSeq);
+            } else {
+              conv.newCount = (Number(conv.newCount) || 0) + fresh.length;
+            }
+            msgrUpdatePill();
+          }
+          msgrRenderList();
+        } catch (_) {
+          /* transient: the next tick retries */
+        } finally {
+          msgr.polling = false;
+        }
+      }
+
+      async function msgrRefreshPreviews() {
+        const msgr = msgrState();
+        msgr.previewAt = Date.now();
+        const items = msgrConversations().filter(item => !item.denied);
+        await Promise.allSettled(items.map(async item => {
+          const page = await api(msgrHistoryPath(item.id, { limit: 1, detail: "compact" }));
+          if (state.msgr !== msgr) return;
+          msgr.previews[item.id] = { message: page.messages?.[0] || null, latestSeq: Number(page.latest_seq) || 0 };
+        }));
+        if (state.msgr === msgr && state.view === "room") msgrRenderList();
+      }
+
+      async function msgrRefreshInbox() {
+        const msgr = msgrState();
+        msgr.inboxAt = Date.now();
+        try {
+          const meta = await api(pathFor("/inbox?mark_read=0&limit=1&detail=compact"));
+          if (state.msgr !== msgr) return;
+          msgr.unread = inboxUnreadTotal(meta);
+          msgr.pendingTotal = Number(meta.pending_disposition_total) || 0;
+          if (msgr.pendingOpen && msgr.pendingTotal) await msgrLoadPending();
+          if (state.view === "room") { msgrRenderList(); updateChrome(); }
+        } catch (_) { /* keep the last known counts */ }
+      }
+
+      async function msgrLoadPending() {
+        const msgr = msgrState();
+        const inbox = await api(pathFor("/inbox?mark_read=0&limit=20&detail=full"));
+        if (state.msgr !== msgr) return;
+        state.data.inbox = inbox;
+        msgr.pendingLoaded = true;
+        msgr.pendingTotal = Number(inbox.pending_disposition_total) || (inbox.pending_dispositions || []).length;
+      }
+
+      // Every 4s while the messenger is open: the open conversation's probe;
+      // conversation previews every 20s and inbox counts every 30s.
+      function msgrTick() {
+        if (state.view !== "room" || document.hidden || !state.projectId || !consoleAccessAllowed()) return;
+        const msgr = msgrState();
+        msgrPoll();
+        const now = Date.now();
+        if (now - msgr.previewAt > 20000) msgrRefreshPreviews();
+        if (now - msgr.inboxAt > 30000) msgrRefreshInbox();
+      }
+
+      function msgrSetStatus(text, error = false) {
+        const node = $("#msgr-status");
+        if (!node) return;
+        node.textContent = text || "";
+        node.classList.toggle("error", Boolean(error));
+      }
+
+      async function msgrSend(form, values) {
+        const msgr = msgrState();
+        const id = msgr.open;
+        if (!id || msgr.sending) return;
+        let body;
+        try {
+          body = roomSendBody({ ...values, reply_to: msgr.replies[id] || "",
+            target_project: id === "local" ? "" : id }, state.projectId);
+        } catch (error) { msgrSetStatus(error.message, true); return; }
+        msgr.sending = true;
+        msgrSetStatus("Sending…");
+        const area = $("#msgr-body", form);
+        if (area) area.readOnly = true;
+        try {
+          const result = await api(pathFor("/room"), { method: "POST", body });
+          for (const warning of result?.warnings || []) toast(warning, "warning");
+          msgr.drafts[id] = "";
+          delete msgr.replies[id];
+          msgr.compose = { msg_type: "chat", task_id: "", mentions: "" };
+          if (area) { area.value = ""; autoGrowComposer(area); }
+          const replying = $(".msgr-replying", form);
+          if (replying) replying.hidden = true;
+          form.querySelectorAll(".msgr-options input").forEach(input => { input.value = ""; });
+          const type = form.querySelector('.msgr-options select[name="msg_type"]');
+          if (type) type.value = "chat";
+          msgrSetStatus("");
+          if (msgr.searchOpen) { msgr.searchOpen = false; msgr.search = null; msgrRenderPane(); }
+          msgrConv(id).atBottom = true;
+          await msgrPoll({ force: true });
+          const feed = $("#msgr-feed");
+          if (feed) feed.scrollTop = feed.scrollHeight;
+        } catch (error) {
+          msgrSetStatus(`Not sent: ${error.message || error}`, true);
+        } finally {
+          msgr.sending = false;
+          if (area) { area.readOnly = false; area.focus({ preventScroll: true }); }
+        }
+      }
+
+      async function msgrRunSearch(query) {
+        const msgr = msgrState();
+        const id = msgr.open;
+        const q = String(query || "").trim();
+        if (!id) return;
+        if (!q) { msgr.search = null; msgrRenderFeed({ toBottom: true }); return; }
+        const search = { q, messages: [], total: 0, hasOlder: false, loaded: false, loadingOlder: false, olderError: "" };
+        msgr.search = search;
+        msgrRenderFeed({ toBottom: true });
+        try {
+          const page = await api(msgrHistoryPath(id, { q }));
+          if (msgr.search !== search) return;
+          search.messages = msgrMerge([], page.messages || []);
+          search.total = Number(page.total) || search.messages.length;
+          search.hasOlder = Boolean(page.has_more);
+          search.loaded = true;
+        } catch (error) {
+          if (msgr.search !== search) return;
+          search.loaded = true;
+          search.olderError = error.message || String(error);
+        }
+        msgrRenderFeed({ toBottom: true });
+      }
+
+      async function msgrHandleAction(action, button) {
+        const msgr = msgrState();
+        if (action === "msgr-open") { msgrNavigate(button.dataset.conversation); return true; }
+        if (action === "msgr-back") { msgrNavigate(null); return true; }
+        if (action === "msgr-older") { await msgrLoadOlder(); return true; }
+        if (action === "msgr-retry") { await msgrLoadNewest(msgr.open); return true; }
+        if (action === "msgr-bottom") {
+          const feed = $("#msgr-feed");
+          if (feed) feed.scrollTop = feed.scrollHeight;
+          msgrConv(msgr.open).newCount = 0;
+          msgrUpdatePill();
+          return true;
+        }
+        if (action === "msgr-options") {
+          msgr.optionsOpen = !msgr.optionsOpen;
+          const options = $(".msgr-options");
+          if (options) options.hidden = !msgr.optionsOpen;
+          button.setAttribute("aria-expanded", msgr.optionsOpen ? "true" : "false");
+          return true;
+        }
+        if (action === "msgr-search-toggle") {
+          msgr.searchOpen = !msgr.searchOpen;
+          const bar = $(".msgr-searchbar");
+          if (bar) bar.hidden = !msgr.searchOpen;
+          button.classList.toggle("on", msgr.searchOpen);
+          if (msgr.searchOpen) $("#msgr-search")?.focus();
+          else { msgr.search = null; const input = $("#msgr-search"); if (input) input.value = ""; msgrRenderFeed({ toBottom: true }); }
+          return true;
+        }
+        if (action === "msgr-reply" || action === "msgr-copy") {
+          const conv = msgrConv(msgr.open);
+          const source = msgr.search?.messages || [];
+          const message = [...conv.messages, ...source].find(item => Number(item.seq) === Number(button.dataset.seq));
+          if (!message) return true;
+          if (action === "msgr-copy") {
+            await navigator.clipboard?.writeText(String(message.body || ""));
+            toast("Message copied");
+            return true;
+          }
+          if (!message.event_id) throw new Error("This message cannot be replied to.");
+          msgr.replies[msgr.open] = message.event_id;
+          const chip = $(".msgr-replying");
+          if (chip) {
+            chip.hidden = false;
+            chip.querySelector("span").innerHTML = `Replying to <strong>${h(roomSender(message).name)}</strong> · ${h(String(message.body || "").slice(0, 80))}`;
+          }
+          $("#msgr-body")?.focus();
+          return true;
+        }
+        if (action === "msgr-clear-reply") {
+          delete msgr.replies[msgr.open];
+          const chip = $(".msgr-replying");
+          if (chip) chip.hidden = true;
+          return true;
+        }
+        if (action === "msgr-pending") {
+          msgr.pendingOpen = !msgr.pendingOpen;
+          msgrRenderList();
+          if (msgr.pendingOpen && !msgr.pendingLoaded) {
+            try { await msgrLoadPending(); } finally { msgrRenderList(); }
+          }
+          return true;
+        }
+        if (action === "msgr-mark-read") {
+          await mutate("Inbox marked read", markInboxReadAll);
+          await msgrRefreshInbox();
+          return true;
+        }
+        return false;
       }
 
       function renderRoom() {
@@ -4304,11 +5128,16 @@
       }
 
       document.addEventListener("click", async event => {
+        const mmBubble = event.target.closest?.("#msgr-feed .mm-bubble");
+        if (mmBubble && !String(window.getSelection?.() || "")) mmBubble.closest(".mm")?.classList.toggle("show-actions");
         const bubble = event.target.closest?.("#room-feed .msg.cont .msg-bubble");
         if (bubble && !String(window.getSelection?.() || "")) bubble.closest(".msg")?.classList.toggle("actions-open");
         const viewButton = event.target.closest("[data-view]");
         if (viewButton) {
+          const leavingRoom = state.view === "room" && viewButton.dataset.view !== "room";
+          if (leavingRoom) msgrSaveScroll();
           state.view = viewButton.dataset.view;
+          if (leavingRoom) loadProjectData({ quiet: true });
           history.replaceState(null, "", `#${state.view}`);
           render();
           content.focus({ preventScroll: true });
@@ -4318,6 +5147,7 @@
         if (!button || button.disabled) return;
         const action = button.dataset.action;
         try {
+          if (action.startsWith("msgr-")) { await msgrHandleAction(action, button); return; }
           if (action === "show-client-install") {
             state.setupWizard = "clients";
             render({ force: true });
@@ -4529,14 +5359,9 @@
             await mutate(`Relationship with ${button.dataset.project} deleted`, () => api(pathFor(`/bridges/${encodeURIComponent(button.dataset.project)}`), { method: "DELETE" }));
           }
           if (action === "open-connected-room") {
-            state.roomConversation = button.dataset.project;
-            state.roomCompose = { ...state.roomCompose, target_project: "", reply_to: "" };
-            resetFeed("room");
-            delete state.data.room;
             state.view = "room";
-            history.replaceState(null, "", "#room");
-            render({ force: true, feedTransition: "room" });
-            await loadProjectData({ quiet: true, feedTransition: "room" });
+            history.replaceState(null, "", msgrHash(button.dataset.project));
+            render({ force: true });
             content.focus({ preventScroll: true });
           }
           if (action === "swap-room-workspace") {
@@ -4589,6 +5414,10 @@
       });
 
       document.addEventListener("change", async event => {
+        if (event.target.closest?.(".msgr-composer") && event.target.name in (state.msgr?.compose || {})) {
+          state.msgr.compose[event.target.name] = event.target.value;
+          return;
+        }
         if (event.target.id === "setup-mode") {
           state.setupMode = event.target.value;
           renderServerSetup();
@@ -4746,6 +5575,28 @@
           updateBulkDisposePreview();
           return;
         }
+        if (event.target.id === "msgr-filter") {
+          msgrState().filter = event.target.value;
+          msgrSetHtml($("#msgr-rows"), msgrRowsHtml());
+          return;
+        }
+        if (event.target.id === "msgr-search") {
+          clearTimeout(state.msgrSearchTimer);
+          const value = event.target.value;
+          state.msgrSearchTimer = setTimeout(() => msgrRunSearch(value), ROOM_SEARCH_DEBOUNCE_MS);
+          return;
+        }
+        if (event.target.closest?.(".msgr-composer")) {
+          const msgr = msgrState();
+          if (event.target.id === "msgr-body") {
+            if (msgr.open) msgr.drafts[msgr.open] = event.target.value;
+            autoGrowComposer(event.target);
+            msgrSetStatus("");
+          } else if (event.target.name && event.target.name in msgr.compose) {
+            msgr.compose[event.target.name] = event.target.value;
+          }
+          return;
+        }
         if (event.target.id === "room-search") {
           queueRoomSearch(event.target.value);
           return;
@@ -4784,6 +5635,20 @@
       });
 
       document.addEventListener("scroll", event => {
+        if (event.target?.id === "msgr-feed" && state.msgr?.open) {
+          const feed = event.target;
+          const conv = msgrConv(state.msgr.open);
+          conv.atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 60;
+          conv.scrollTop = feed.scrollTop;
+          if (conv.atBottom && conv.newCount) {
+            conv.newCount = 0;
+            msgrUpdatePill();
+            msgrMarkSeen(state.msgr.open, conv.latestSeq);
+            msgrRenderList();
+          }
+          if (feed.scrollTop < 250) msgrLoadOlder();
+          return;
+        }
         if (event.target?.id === "room-feed") {
           const feed = event.target;
           const chat = state.roomChat;
@@ -4808,6 +5673,30 @@
 
       document.addEventListener("keydown", event => {
         const target = event.target;
+        if (target?.id === "msgr-body") {
+          if (msgrEnterSends(event, matchMedia("(pointer: coarse)").matches)) {
+            event.preventDefault();
+            if (!state.msgr?.sending) target.form?.requestSubmit();
+          }
+          return;
+        }
+        if (target?.id === "msgr-search" && event.key === "Escape") {
+          event.preventDefault();
+          $('[data-action="msgr-search-toggle"]')?.click();
+          $("#msgr-body")?.focus();
+          return;
+        }
+        if (state.view === "room" && $("#msgr")) {
+          const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(target?.tagName || "") || target?.isContentEditable;
+          if (!typing && event.key === "/" && state.msgr?.open && !event.ctrlKey && !event.metaKey && !event.altKey) {
+            event.preventDefault();
+            if (!state.msgr.searchOpen) $('[data-action="msgr-search-toggle"]')?.click();
+            else $("#msgr-search")?.focus();
+          } else if (!typing && event.key === "Escape" && state.msgr?.open && !matchMedia("(min-width: 781px)").matches) {
+            msgrNavigate(null);
+          }
+          return;
+        }
         if (target?.id === "room-body") {
           if (composerKeyAction(event) === "send") {
             event.preventDefault();
@@ -4992,6 +5881,9 @@
           if (kind === "send-room") {
             await sendRoomMessage(form, values);
           }
+          if (kind === "msgr-send") {
+            await msgrSend(form, values);
+          }
           if (kind === "bulk-dispose") {
             const before = Number(values.before_seq);
             if (!Number.isFinite(before) || before < 1) throw new Error("Enter the event number to resolve through.");
@@ -5149,7 +6041,9 @@
       });
 
       document.addEventListener("visibilitychange", () => {
-        if (!document.hidden && state.prefs.autoRefresh && state.projectId) loadProjectData({ quiet: true });
+        if (document.hidden || !state.prefs.autoRefresh || !state.projectId) return;
+        if (state.view === "room") { msgrTick(); return; }
+        loadProjectData({ quiet: true });
       });
 
       bootstrap().catch(error => {
