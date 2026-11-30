@@ -15079,8 +15079,10 @@ else
   wget -qO "$TMP/plugin.zip" "$BASE/plugin.zip"
 fi
 python3 - "$TMP/plugin.zip" "$DEST" "$EXPECTED_VERSION" <<'PYEOF'
-import json, os, re, shutil, sys, tempfile, zipfile
+import errno, json, os, re, shutil, sys, tempfile, zipfile
 from pathlib import PurePosixPath
+
+UNRENAMEABLE = (errno.EXDEV, errno.EBUSY)
 
 zip_path, dest, expected_version = sys.argv[1:4]
 required_files = {required_files}
@@ -15099,6 +15101,23 @@ def remove_path(path):
         os.unlink(path)
     else:
         shutil.rmtree(path)
+
+def empty_dir(path):
+    for name in os.listdir(path):
+        remove_path(os.path.join(path, name))
+
+def move_children(source, target):
+    for name in os.listdir(source):
+        shutil.move(os.path.join(source, name), os.path.join(target, name))
+
+def copy_children(source, target):
+    for name in os.listdir(source):
+        src = os.path.join(source, name)
+        dst = os.path.join(target, name)
+        if os.path.isdir(src) and not os.path.islink(src):
+            shutil.copytree(src, dst, symlinks=True)
+        else:
+            shutil.copy2(src, dst, follow_symlinks=False)
 
 try:
     with zipfile.ZipFile(zip_path) as archive:
@@ -15157,22 +15176,52 @@ try:
 
     # Validate everything before touching the active plugin. The two renames
     # stay on one filesystem; any ordinary failure restores the prior bundle.
+    # A directory from a Docker image layer (overlayfs) or a mount point
+    # cannot be renamed (EXDEV/EBUSY). Then keep the directory itself, copy it
+    # to the backup, and swap its contents in place with the same rollback.
+    in_place = False
     if os.path.lexists(dest):
         backup = tempfile.mkdtemp(prefix=".attacca-backup-", dir=parent)
         os.rmdir(backup)
-        os.replace(dest, backup)
-    try:
-        os.replace(stage, dest)
-        stage = None
-    except BaseException:
-        if backup is not None and not os.path.lexists(dest):
-            os.replace(backup, dest)
-            backup = None
-        raise
+        try:
+            os.replace(dest, backup)
+        except OSError as error:
+            if error.errno not in UNRENAMEABLE or os.path.islink(dest) \\
+                    or not os.path.isdir(dest):
+                raise
+            in_place = True
+            shutil.copytree(dest, backup, symlinks=True)
+    if in_place:
+        try:
+            empty_dir(dest)
+            move_children(stage, dest)
+        except BaseException:
+            try:
+                empty_dir(dest)
+                copy_children(backup, dest)
+            except BaseException:
+                print("attacca: could not restore the previous plugin; a full "
+                      "copy is kept at " + backup, file=sys.stderr)
+                backup = None
+            raise
+    else:
+        try:
+            os.replace(stage, dest)
+            stage = None
+        except BaseException:
+            if backup is not None and not os.path.lexists(dest):
+                os.replace(backup, dest)
+                backup = None
+            raise
     if backup is not None:
         os.makedirs(os.path.dirname(rollback), exist_ok=True)
         remove_path(rollback)
-        os.replace(backup, rollback)
+        try:
+            os.replace(backup, rollback)
+        except OSError as error:
+            if error.errno not in UNRENAMEABLE:
+                raise
+            shutil.move(backup, rollback)
     backup = None
 finally:
     remove_path(stage)
