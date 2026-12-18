@@ -21,6 +21,7 @@ HTTP implementation lives in :mod:`sync_client`.
 
 from __future__ import annotations
 
+import collections
 import hashlib
 import inspect
 import json
@@ -116,6 +117,43 @@ _SYNC_MODES = {
 # How many times an oversized delta is re-chunked when a concurrent writer
 # moves the ledger head between the small drain and the large resources.
 CHUNKED_PULL_ATTEMPTS = 3
+
+# Process-local cache of verified identity mirrors.
+#
+# A stored mirror is fully validated (wrapper, schema-v1 snapshot, hash chain,
+# projection, negotiated capabilities, and its snapshot digest) the first
+# time this process reads it, and again whenever the file is not the exact
+# file this process last validated or wrote.  "Exact" is the file's identity
+# and change stamps (device, inode, size, mtime_ns, ctime_ns): taken from the
+# open descriptor that was read and validated, or from the path right after
+# this process's own atomic replace while it holds the identity lock (and
+# only when the inode is the one it wrote).  Every writer of every version
+# replaces the file atomically under that lock, so another writer always
+# changes the inode and ctime, and ctime cannot be set back by utime().  The
+# cache never changes what is stored on disk or how it is verified.  Content
+# (the parsed snapshot) is kept for the few most recently used mirrors only;
+# a mirror whose content was dropped keeps its small verified header, and its
+# content is read back only after the file's bytes prove to be the verified
+# ones (same identity stamps and same SHA-256 of the whole file).
+_VERIFIED_MIRRORS = collections.OrderedDict()
+_VERIFIED_MIRRORS_LOCK = threading.Lock()
+_VERIFIED_MIRROR_CONTENT_ENTRIES = 4
+# Two mirrors at the protocol ceiling (MAX_SNAPSHOT_BYTES + 1 MiB each) fit.
+_VERIFIED_MIRROR_CONTENT_BYTES = 160 * 1024 * 1024
+_VERIFIED_MIRROR_HEADER_ENTRIES = 64
+# Projection resources whose protocol validation is row by row and is not
+# read by any cross-resource rule (sync_protocol.validate_identity_projection,
+# _validate_conversation_projection and _validate_negotiated_identity_resources
+# as shipped with projection schema 4).  A pull that replaces one of them has
+# already validated it as a partial projection; the merged mirror's
+# cross-resource rules are then checked on the projection without their rows.
+# With any other projection schema the merged projection is validated whole.
+_ROW_LOCAL_PROJECTION_RESOURCES = frozenset({
+    "room_messages", "full_log", "tasks", "decisions",
+    "message_dispositions", "task_plans",
+})
+_ROW_LOCAL_CHECKED_PROJECTION_SCHEMA = 4
+_MISSING = object()
 
 _MUTATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,199}$")
 _RECORD_NAME_RE = re.compile(r"^(\d{20})\.json$")
@@ -228,6 +266,69 @@ def _json_copy(value, max_bytes=None):
 
 def _sha256(value):
     return hashlib.sha256(_canonical_bytes(value)).hexdigest()
+
+
+def _verified_copy(value):
+    """Return what ``_json_copy`` returns, for content already verified here.
+
+    ``_json_copy`` walks the value for its JSON bounds before encoding it.
+    Content held by the verified-mirror cache passed that walk (inside its
+    wrapper, at one more level of depth) when it was read or written, and it
+    is never mutated, so only the canonical encode/decode is repeated.
+    """
+    return json.loads(json.dumps(
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        allow_nan=False))
+
+
+def _later_timestamp(left, right):
+    """True when ISO timestamp ``left`` is strictly later than ``right``."""
+    try:
+        parse = lambda value: datetime.fromisoformat(  # noqa: E731
+            str(value).replace("Z", "+00:00"))
+        return parse(left) > parse(right)
+    except (TypeError, ValueError):
+        return False
+
+
+def _timestamp_after_ns(value, epoch_ns):
+    """True when ISO timestamp ``value`` is later than ``epoch_ns``."""
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            return False
+        return parsed.timestamp() * 1e9 > float(epoch_ns)
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _same_json(stored, received):
+    """True when two values have the same canonical JSON (types included).
+
+    Python's ``==`` alone would equate ``true`` with ``1`` and ``1`` with
+    ``1.0``; a value whose JSON changed must be stored.
+    """
+    if stored is _MISSING or stored != received:
+        return False
+    encode = lambda value: json.dumps(  # noqa: E731 - local helper
+        value, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        allow_nan=False)
+    return encode(stored) == encode(received)
+
+
+def _json_node_count(value):
+    """Count JSON values exactly as sync_protocol's bounded walk counts them.
+
+    Used only on the small mirror header (never on a snapshot).
+    """
+    count = 1
+    if isinstance(value, dict):
+        for child in value.values():
+            count += _json_node_count(child)
+    elif isinstance(value, list):
+        for child in value:
+            count += _json_node_count(child)
+    return count
 
 
 def _utc_now():
@@ -384,13 +485,90 @@ def _read_json_file(path, max_bytes):
             os.close(descriptor)
 
 
+def _file_signature(details):
+    """Identity and change stamps of one regular file (see _VERIFIED_MIRRORS)."""
+    return (details.st_dev, details.st_ino, details.st_size,
+            details.st_mtime_ns, details.st_ctime_ns)
+
+
+def _path_signature(path):
+    """The current file's stamps, or None when it is absent or not regular."""
+    try:
+        details = os.lstat(str(path))
+    except OSError:
+        return None
+    if not stat.S_ISREG(details.st_mode):
+        return None
+    return _file_signature(details)
+
+
+def _read_mirror_bytes(path, max_bytes):
+    """Read one mirror file whole: ``(raw bytes, stamps or None)``.
+
+    Refuses exactly what :func:`_read_json_file` refuses.  The stamps are the
+    open descriptor's, and None when the file changed while it was read, so
+    nothing is ever cached from a torn read.
+    """
+    path = Path(path)
+    _reject_symlink_components(path)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(str(path), flags)
+    except OSError as error:
+        raise OfflineSyncError("cannot open %s: %s" % (path.name, error)) from error
+    try:
+        details = os.fstat(descriptor)
+        if not stat.S_ISREG(details.st_mode):
+            raise OfflineSyncError("offline file is not regular: %s" % path)
+        if details.st_size > int(max_bytes):
+            raise OfflineSyncError("offline file exceeds its size limit: %s" % path)
+        with os.fdopen(descriptor, "rb") as handle:
+            descriptor = None
+            raw = handle.read(int(max_bytes) + 1)
+            after = os.fstat(handle.fileno())
+        if len(raw) > int(max_bytes):
+            raise OfflineSyncError("offline file exceeds its size limit: %s" % path)
+        signature = _file_signature(details)
+        if _file_signature(after) != signature or len(raw) != details.st_size:
+            signature = None
+        return raw, signature
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
+def _parse_mirror_bytes(raw, path, max_bytes):
+    """Parse and bound-check mirror bytes exactly as _read_json_file does."""
+    try:
+        value = json.loads(raw.decode("utf-8"))
+        _canonical_bytes(value, max_bytes=max_bytes)
+        return value
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise OfflineSyncError(
+            "cannot parse %s: %s" % (Path(path).name, error)) from error
+
+
 def _atomic_replace_json(path, value, max_bytes=None):
+    _atomic_replace_bytes(
+        path, lambda: _canonical_bytes(value, max_bytes=max_bytes) + b"\n")
+
+
+def _atomic_replace_bytes(path, data):
+    """Write+fsync a temporary file, rename it over ``path``, fsync the folder.
+
+    ``data`` is bytes, or a callable returning them (called after the folder
+    and symlink checks, as before).  Returns the new file's stamps when the
+    path still names the inode this call wrote, else None.
+    """
     target = Path(path)
     parent = _ensure_private_directory(target.parent)
     _reject_symlink_components(target)
     if target.exists() and target.is_symlink():
         raise OfflineSyncError("refusing symlinked offline file %s" % target)
-    data = _canonical_bytes(value, max_bytes=max_bytes) + b"\n"
+    if callable(data):
+        data = data()
     descriptor, temporary = tempfile.mkstemp(
         prefix=".%s." % target.name, suffix=".tmp", dir=str(parent))
     try:
@@ -400,6 +578,7 @@ def _atomic_replace_json(path, value, max_bytes=None):
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+            written = os.fstat(handle.fileno())
         _reject_symlink_components(target)
         os.replace(temporary, target)
         os.chmod(target, 0o600)
@@ -412,6 +591,11 @@ def _atomic_replace_json(path, value, max_bytes=None):
         except FileNotFoundError:
             pass
         raise
+    current = _path_signature(target)
+    if current is None or current[:3] != (
+            written.st_dev, written.st_ino, len(data)):
+        return None
+    return current
 
 
 def _atomic_create_json(path, value, temporary_directory):
@@ -464,6 +648,82 @@ def _contains_reserved_attribution(value):
     if isinstance(value, list):
         return any(_contains_reserved_attribution(item) for item in value)
     return False
+
+
+class _VerifiedMirror:
+    """One verified stored mirror: its stamps, header, cursor and content.
+
+    Immutable once built; dropping content makes a new header-only entry, so
+    a caller that already holds the content keeps it.  Nothing in it is ever
+    mutated: every public reader copies.
+    """
+
+    __slots__ = ("signature", "file_sha256", "size", "header", "cursor",
+                 "wrapper")
+
+    def __init__(self, signature, file_sha256, size, wrapper, header=None,
+                 cursor=None):
+        self.signature = signature
+        self.file_sha256 = file_sha256
+        self.size = int(size)
+        if header is None:
+            header = {key: value for key, value in wrapper.items()
+                      if key != "snapshot"}
+            header["snapshot"] = None
+            cursor = wrapper["snapshot"]["cursor"]
+        self.header = header
+        self.cursor = cursor
+        self.wrapper = wrapper
+
+    def without_content(self):
+        return _VerifiedMirror(
+            self.signature, self.file_sha256, self.size, None,
+            header=self.header, cursor=self.cursor)
+
+    def with_content(self, wrapper):
+        return _VerifiedMirror(
+            self.signature, self.file_sha256, self.size, wrapper,
+            header=self.header, cursor=self.cursor)
+
+
+def _mirror_cache_get(key, signature):
+    if signature is None:
+        return None
+    with _VERIFIED_MIRRORS_LOCK:
+        entry = _VERIFIED_MIRRORS.get(key)
+        if entry is None or entry.signature != signature:
+            return None
+        _VERIFIED_MIRRORS.move_to_end(key)
+        return entry
+
+
+def _mirror_cache_put(key, entry):
+    """Remember one verified mirror; keep content only for the newest few."""
+    with _VERIFIED_MIRRORS_LOCK:
+        if entry is None or entry.signature is None:
+            _VERIFIED_MIRRORS.pop(key, None)
+            return
+        _VERIFIED_MIRRORS[key] = entry
+        _VERIFIED_MIRRORS.move_to_end(key)
+        kept_entries = kept_bytes = 0
+        for item_key in reversed(list(_VERIFIED_MIRRORS)):
+            item = _VERIFIED_MIRRORS[item_key]
+            if item.wrapper is None:
+                continue
+            if item_key == key or (
+                    kept_entries < _VERIFIED_MIRROR_CONTENT_ENTRIES and
+                    kept_bytes + item.size <= _VERIFIED_MIRROR_CONTENT_BYTES):
+                kept_entries += 1
+                kept_bytes += item.size
+            else:
+                _VERIFIED_MIRRORS[item_key] = item.without_content()
+        while len(_VERIFIED_MIRRORS) > _VERIFIED_MIRROR_HEADER_ENTRIES:
+            _VERIFIED_MIRRORS.popitem(last=False)
+
+
+def _mirror_cache_drop(key):
+    with _VERIFIED_MIRRORS_LOCK:
+        _VERIFIED_MIRRORS.pop(key, None)
 
 
 @dataclass(frozen=True)
@@ -863,15 +1123,110 @@ class OfflineProjectSync:
         }
 
     def _load_mirror_locked(self, require_current_scope=True):
+        """Return the verified stored wrapper (content included).
+
+        The returned object belongs to the verified-mirror cache: callers
+        read it and never mutate it; public readers return copies.
+        """
+        return self._mirror_entry_locked(
+            require_current_scope=require_current_scope, content=True).wrapper
+
+    def _mirror_header_locked(self, require_current_scope=True):
+        """``(header, cursor)`` of the verified stored mirror, without content.
+
+        Runs every check of :meth:`_load_mirror_locked` that depends on this
+        client, and fully verifies the file first when this process has not
+        verified these exact bytes; it never reads an unchanged file.
+        """
+        entry = self._mirror_entry_locked(
+            require_current_scope=require_current_scope, content=False)
+        return entry.header, entry.cursor
+
+    def _mirror_entry_locked(self, require_current_scope=True, content=True):
         if not self.has_mirror():
             raise OfflineMirrorError(
                 "no verified identity-scoped mirror for project %s" %
                 self.project_id)
+        path = self.mirror_path
+        key = str(path)
         try:
-            wrapper = _read_json_file(
-                self.mirror_path, protocol.MAX_SNAPSHOT_BYTES + 1024 * 1024)
+            _reject_symlink_components(path)
         except OfflineSyncError as error:
             raise OfflineMirrorError(str(error)) from error
+        entry = _mirror_cache_get(key, _path_signature(path))
+        if entry is None:
+            return self._verify_mirror_file_locked(path, require_current_scope)
+        if content and entry.wrapper is None:
+            entry = self._restore_mirror_content_locked(path, entry)
+            if entry is None:
+                return self._verify_mirror_file_locked(
+                    path, require_current_scope)
+        self._check_mirror_wrapper(
+            entry.wrapper if entry.wrapper is not None else entry.header,
+            require_current_scope, verify_content=False)
+        return entry
+
+    def _verify_mirror_file_locked(self, path, require_current_scope):
+        """Read and fully validate the stored file; remember it on success."""
+        key = str(path)
+        _mirror_cache_drop(key)
+        max_bytes = protocol.MAX_SNAPSHOT_BYTES + 1024 * 1024
+        try:
+            raw, signature = _read_mirror_bytes(path, max_bytes)
+            wrapper = _parse_mirror_bytes(raw, path, max_bytes)
+        except OfflineSyncError as error:
+            raise OfflineMirrorError(str(error)) from error
+        verified = {}
+        try:
+            self._check_mirror_wrapper(
+                wrapper, require_current_scope, verify_content=True,
+                verified=verified)
+        except OfflineSyncError:
+            # A file whose content and digest are valid but which fails a
+            # check of THIS client (another actor's scope, another visibility
+            # generation, other capabilities) is still remembered as
+            # verified content: every later call re-runs those checks on it
+            # and raises the same error without re-validating the body.
+            snapshot = verified.get("snapshot")
+            if snapshot is not None \
+                    and wrapper.get("snapshot_sha256") == _sha256(snapshot):
+                _mirror_cache_put(key, _VerifiedMirror(
+                    signature, hashlib.sha256(raw).hexdigest(), len(raw),
+                    wrapper))
+            raise
+        entry = _VerifiedMirror(
+            signature, hashlib.sha256(raw).hexdigest(), len(raw), wrapper)
+        _mirror_cache_put(key, entry)
+        return entry
+
+    def _restore_mirror_content_locked(self, path, entry):
+        """Re-read content dropped from the cache, only if the bytes are the
+        verified ones; None sends the caller to a full validation."""
+        try:
+            raw, signature = _read_mirror_bytes(
+                path, protocol.MAX_SNAPSHOT_BYTES + 1024 * 1024)
+        except OfflineSyncError:
+            return None
+        if signature is None or signature != entry.signature \
+                or hashlib.sha256(raw).hexdigest() != entry.file_sha256:
+            return None
+        try:
+            wrapper = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return None
+        restored = entry.with_content(wrapper)
+        _mirror_cache_put(str(path), restored)
+        return restored
+
+    def _check_mirror_wrapper(self, wrapper, require_current_scope,
+                              verify_content, verified=None):
+        """The stored-mirror checks, in their original order.
+
+        ``verify_content`` is False only for a wrapper this process verified
+        from these exact bytes, or wrote itself from verified content: the
+        snapshot body's protocol validation and its digest were proven then.
+        Every check that depends on this client runs on every call.
+        """
         required = {
             "format", "schema_version", "normalized_server_url",
             "storage_key", "mirror_key", "scope_fingerprint", "scope",
@@ -892,11 +1247,15 @@ class OfflineProjectSync:
                 wrapper["projection_capabilities"])
             visibility = protocol.validate_visibility_fingerprint(
                 wrapper["visibility_fingerprint"])
-            snapshot = protocol.validate_snapshot(
-                wrapper["snapshot"], expected_scope=scope,
-                expected_visibility=visibility)
-            protocol.validate_projection_for_capabilities(
-                snapshot["projection"], scope, capabilities)
+            snapshot = None
+            if verify_content:
+                snapshot = protocol.validate_snapshot(
+                    wrapper["snapshot"], expected_scope=scope,
+                    expected_visibility=visibility)
+                protocol.validate_projection_for_capabilities(
+                    snapshot["projection"], scope, capabilities)
+                if verified is not None:
+                    verified["snapshot"] = snapshot
         except protocol.SyncProtocolError as error:
             error_class = OfflineSchemaCompatibilityError \
                 if protocol.is_schema_compatibility_error(error) \
@@ -920,7 +1279,7 @@ class OfflineProjectSync:
                 and visibility != self.visibility_fingerprint:
             raise OfflineVisibilityChangedError(
                 "stored mirror visibility differs from this client scope")
-        if wrapper["snapshot_sha256"] != _sha256(snapshot):
+        if verify_content and wrapper["snapshot_sha256"] != _sha256(snapshot):
             raise OfflineMirrorError("stored snapshot digest mismatch")
         return wrapper
 
@@ -930,7 +1289,7 @@ class OfflineProjectSync:
     def _cursor_locked(self):
         if not self.has_mirror():
             return protocol.make_cursor(0, protocol.GENESIS_HASH, 0)
-        return _json_copy(self._current_snapshot_locked()["cursor"])
+        return _json_copy(self._mirror_header_locked()[1])
 
     def _rebind_scope_locked(self, scope, visibility):
         self.scope = protocol.validate_scope(scope)
@@ -952,62 +1311,146 @@ class OfflineProjectSync:
             envelope, allow_scope_change=reset,
             allow_visibility_change=reset or self.visibility_fingerprint is None)
         with self._locked():
-            old_wrapper = self._load_mirror_locked(
-                require_current_scope=not reset) if self.has_mirror() else None
-            scope_change = checked["scope"] != self.scope
-            if scope_change:
-                _, journal = self._journal_locked()
-                if journal["ready"] or journal["blocked"] \
-                        or journal["conflicts"] or journal["awaiting"]:
-                    raise OfflineIdentityChangedError(
-                        "cannot rebind actor/role while the old outbox has "
-                        "pending, conflicting, or unconverged writes")
-            if old_wrapper is not None and not reset:
-                old = old_wrapper["snapshot"]
-                if checked["scope"] != old["scope"] \
-                        or checked["visibility_fingerprint"] != \
-                        old["visibility_fingerprint"]:
-                    raise OfflineIdentityChangedError(
-                        "normal mirror advance cannot change scope/visibility")
-                old_records = old["records"]
-                if checked["cursor"]["event_seq"] < old["cursor"]["event_seq"] \
-                        or checked["cursor"]["context_version"] < \
-                        old["cursor"]["context_version"] \
-                        or checked["records"][:len(old_records)] != old_records:
-                    raise OfflineMirrorError(
-                        "normal mirror advance is not on the verified local chain")
-            wrapper = self._mirror_wrapper(checked, reset_reason=reset_reason)
-            _, target_directory, target_path = self._mirror_path_for_scope(
-                checked["scope"])
-            _ensure_private_directory(target_directory)
-            _atomic_replace_json(
-                target_path, wrapper,
-                max_bytes=protocol.MAX_SNAPSHOT_BYTES + 1024 * 1024)
-            if scope_change:
-                self._rebind_scope_locked(
-                    checked["scope"], checked["visibility_fingerprint"])
-            elif self.visibility_fingerprint is None or reset:
-                self.visibility_fingerprint = checked["visibility_fingerprint"]
-            state = self._read_state_locked()
-            state.update({
-                "mirror_stale": False,
-                "mirror_verified_at": wrapper["verified_at"],
-                "last_verified_remote_cursor": _json_copy(checked["cursor"]),
-                "last_reset_reason": str(reset_reason) if reset_reason else None,
-            })
-            if old_wrapper is None or state.get("mode") in {
-                    "uninitialized", "offline_uninitialized"}:
-                state["mode"] = "online"
-            self._write_state_locked(state)
-            return _json_copy(checked["cursor"])
+            return self._install_checked_locked(
+                checked, reset=reset, reset_reason=reset_reason)
+
+    def _install_checked_locked(self, checked, *, reset=False,
+                                reset_reason=None, encoded=None):
+        """Install a snapshot this process validated; the lock is held.
+
+        ``checked`` is owned by the caller and is never mutated afterwards: it
+        becomes the verified-mirror cache's content for the written file.
+        ``encoded`` is the result of :meth:`_encode_mirror` when the caller
+        already encoded it (a merged pull), else it is encoded here.
+        """
+        old_wrapper = self._load_mirror_locked(
+            require_current_scope=not reset) if self.has_mirror() else None
+        scope_change = checked["scope"] != self.scope
+        if scope_change:
+            _, journal = self._journal_locked()
+            if journal["ready"] or journal["blocked"] \
+                    or journal["conflicts"] or journal["awaiting"]:
+                raise OfflineIdentityChangedError(
+                    "cannot rebind actor/role while the old outbox has "
+                    "pending, conflicting, or unconverged writes")
+        if old_wrapper is not None and not reset:
+            old = old_wrapper["snapshot"]
+            if checked["scope"] != old["scope"] \
+                    or checked["visibility_fingerprint"] != \
+                    old["visibility_fingerprint"]:
+                raise OfflineIdentityChangedError(
+                    "normal mirror advance cannot change scope/visibility")
+            old_records = old["records"]
+            if checked["cursor"]["event_seq"] < old["cursor"]["event_seq"] \
+                    or checked["cursor"]["context_version"] < \
+                    old["cursor"]["context_version"] \
+                    or checked["records"][:len(old_records)] != old_records:
+                raise OfflineMirrorError(
+                    "normal mirror advance is not on the verified local chain")
+        if encoded is None:
+            try:
+                encoded = self._encode_mirror(checked, reset_reason)
+            except protocol.SyncProtocolError as error:
+                # The former writer raised exactly this for a wrapper that
+                # broke its JSON bounds (_canonical_bytes in the replace).
+                raise OfflineSyncError(str(error)) from error
+        header, data = encoded
+        _, target_directory, target_path = self._mirror_path_for_scope(
+            checked["scope"])
+        _ensure_private_directory(target_directory)
+        signature = _atomic_replace_bytes(target_path, data)
+        wrapper = dict(header)
+        wrapper["snapshot"] = checked
+        _mirror_cache_put(str(target_path), _VerifiedMirror(
+            signature, hashlib.sha256(data).hexdigest(), len(data), wrapper))
+        del data
+        if scope_change:
+            self._rebind_scope_locked(
+                checked["scope"], checked["visibility_fingerprint"])
+        elif self.visibility_fingerprint is None or reset:
+            self.visibility_fingerprint = checked["visibility_fingerprint"]
+        state = self._read_state_locked()
+        state.update({
+            "mirror_stale": False,
+            "mirror_verified_at": wrapper["verified_at"],
+            "last_verified_remote_cursor": _json_copy(checked["cursor"]),
+            "last_reset_reason": str(reset_reason) if reset_reason else None,
+        })
+        if old_wrapper is None or state.get("mode") in {
+                "uninitialized", "offline_uninitialized"}:
+            state["mode"] = "online"
+        self._write_state_locked(state)
+        return _json_copy(checked["cursor"])
+
+    def _encode_mirror(self, snapshot, reset_reason=None):
+        """Encode one mirror file in a single canonical pass.
+
+        Returns ``(header, bytes)``: the wrapper's fields other than
+        ``snapshot``, and the file's bytes.  The bytes are exactly those that
+        ``_mirror_wrapper`` + ``_atomic_replace_json`` produced (the same keys
+        and values, canonical JSON, a trailing newline) under the same JSON
+        bounds: the snapshot is walked and encoded once, inside a one-key
+        object so that the walk sees it at the depth it has in the wrapper,
+        with the item budget the wrapper leaves it; that one encoding gives
+        both ``snapshot_sha256`` and the file.  Raises SyncProtocolError.
+        """
+        header = {
+            "format": MIRROR_FORMAT,
+            "schema_version": MIRROR_SCHEMA_VERSION,
+            "normalized_server_url": self.normalized_server_url,
+            "storage_key": self.storage_key,
+            "mirror_key": self._identity_key(
+                snapshot["scope"], self.projection_capabilities),
+            "projection_capabilities": _json_copy(
+                self.projection_capabilities),
+            "scope_fingerprint": protocol.scope_fingerprint(snapshot["scope"]),
+            "scope": _json_copy(snapshot["scope"]),
+            "visibility_fingerprint": snapshot["visibility_fingerprint"],
+            "verified_at": _utc_now(),
+            "reset_reason": str(reset_reason) if reset_reason else None,
+            "snapshot_sha256": "0" * 64,
+        }
+        # wrapper values = header values (its root counted once) + snapshot
+        # values; the one-key frame adds its own root back.
+        framed = protocol.canonical_json_bytes(
+            {"snapshot": snapshot},
+            max_items=protocol.MAX_JSON_ITEMS - _json_node_count(header) + 1)
+        frame = b'{"snapshot":'
+        if not framed.startswith(frame) or not framed.endswith(b"}"):
+            raise protocol.SyncProtocolError(
+                "invalid_json", "unexpected canonical snapshot frame")
+        body = memoryview(framed)[len(frame):-1]
+        if len(body) > protocol.MAX_SNAPSHOT_BYTES:
+            raise protocol.EnvelopeTooLarge(
+                "envelope_too_large",
+                "canonical JSON is %d bytes; limit is %d" % (
+                    len(body), protocol.MAX_SNAPSHOT_BYTES))
+        header["snapshot_sha256"] = hashlib.sha256(body).hexdigest()
+        parts = {key: _canonical_bytes(value) for key, value in header.items()}
+        parts["snapshot"] = body
+        pieces = []
+        for key in sorted(parts):
+            pieces.extend((b",", _canonical_bytes(key), b":", parts[key]))
+        pieces[0] = b"{"
+        pieces.append(b"}\n")
+        data = b"".join(pieces)
+        del framed, body, pieces, parts
+        limit = protocol.MAX_SNAPSHOT_BYTES + 1024 * 1024
+        if len(data) - 1 > limit:
+            raise protocol.EnvelopeTooLarge(
+                "envelope_too_large",
+                "canonical JSON is %d bytes; limit is %d" % (
+                    len(data) - 1, limit))
+        return header, data
 
     def local_snapshot(self):
         """Return the complete validated schema-v1 snapshot envelope."""
         with self._locked():
-            return _json_copy(self._current_snapshot_locked())
+            return _verified_copy(self._current_snapshot_locked())
 
     def local_projection(self):
-        return _json_copy(self.local_snapshot()["projection"])
+        with self._locked():
+            return _verified_copy(self._current_snapshot_locked()["projection"])
 
     def _record_paths_locked(self):
         paths = []
@@ -1926,8 +2369,7 @@ class OfflineProjectSync:
 
     def _mark_converged_locked(self):
         _, projected = self._journal_locked()
-        snapshot = self._current_snapshot_locked()
-        head = snapshot["cursor"]
+        _, head = self._mirror_header_locked()
         confirmed = []
         for receipt in projected["awaiting"]:
             result = receipt["remote"]
@@ -2002,48 +2444,144 @@ class OfflineProjectSync:
             self._write_state_locked(state)
         return confirmed
 
-    def _install_pull_result(self, result):
+    def _install_pull_result(self, result, _prevalidated=False):
+        """Merge one ``ok`` pull into the verified mirror.
+
+        Costs what the pull carries plus one canonical pass for the write.
+        ``_prevalidated`` is set only for a result returned by
+        :meth:`_remote_pull` in this cycle, which already ran the same
+        validation with the same scope, visibility, and capabilities.  A pull
+        that brings no record, keeps the cursor, and carries resources equal
+        to the stored ones is verified current: nothing is rewritten.
+        """
         with self._locked():
             wrapper = self._load_mirror_locked()
             snapshot = wrapper["snapshot"]
-            try:
-                checked = protocol.validate_pull_result(
-                    result, expected_scope=self.scope,
-                    expected_visibility=self.visibility_fingerprint)
-                if checked["status"] == "ok":
-                    protocol.validate_projection_for_capabilities(
-                        checked["changes"], checked["scope"],
-                        self.projection_capabilities, partial=True)
-            except protocol.SyncProtocolError as error:
-                error_class = OfflineSchemaCompatibilityError \
-                    if protocol.is_schema_compatibility_error(error) \
-                    else OfflineMirrorError
-                raise error_class(
-                    "pull result failed schema-v1/projection-v%d "
-                    "validation: %s" % (
-                        self.projection_capabilities["schema_version"], error)
-                    ) from error
+            if _prevalidated:
+                checked = result
+            else:
+                try:
+                    checked = protocol.validate_pull_result(
+                        result, expected_scope=self.scope,
+                        expected_visibility=self.visibility_fingerprint)
+                    if checked["status"] == "ok":
+                        protocol.validate_projection_for_capabilities(
+                            checked["changes"], checked["scope"],
+                            self.projection_capabilities, partial=True)
+                except protocol.SyncProtocolError as error:
+                    error_class = OfflineSchemaCompatibilityError \
+                        if protocol.is_schema_compatibility_error(error) \
+                        else OfflineMirrorError
+                    raise error_class(
+                        "pull result failed schema-v1/projection-v%d "
+                        "validation: %s" % (
+                            self.projection_capabilities["schema_version"],
+                            error)
+                        ) from error
             if checked["status"] != "ok" \
                     or checked["from_cursor"] != snapshot["cursor"]:
                 raise OfflineMirrorError(
                     "pull result does not advance the current mirror")
-            projection = dict(snapshot["projection"])
-            projection.update(_json_copy(checked["changes"]))
+            changed = bool(checked["records"] or checked["changes"]
+                           or checked["next_cursor"] != checked["from_cursor"])
+            stored = snapshot["projection"]
+            if not checked["records"] \
+                    and checked["next_cursor"] == snapshot["cursor"] \
+                    and all(_same_json(stored.get(name, _MISSING), value)
+                            for name, value in checked["changes"].items()):
+                # The stored snapshot keeps its generated_at and verified_at.
+                self._record_verified_current_locked(wrapper)
+                return changed
+            # ``checked`` is a validated copy owned by this cycle, and the
+            # stored content is never mutated: share both, copy neither.
+            projection = dict(stored)
+            projection.update(checked["changes"])
             records = list(snapshot["records"]) + list(checked["records"])
             try:
-                advanced = protocol.make_snapshot(
-                    self.scope, self.visibility_fingerprint,
-                    checked["next_cursor"], projection, records,
-                    generated_at=checked["generated_at"])
+                advanced = self._merged_snapshot(checked, projection, records)
+                encoded = self._encode_mirror(advanced)
             except protocol.SyncProtocolError as error:
                 error_class = OfflineSchemaCompatibilityError \
                     if protocol.is_schema_compatibility_error(error) \
                     else OfflineMirrorError
                 raise error_class(
                     "merged pull projection failed validation: %s" % error) from error
-            self.install_snapshot(advanced)
-            return bool(checked["records"] or checked["changes"] \
-                        or checked["next_cursor"] != checked["from_cursor"])
+            self._install_checked_locked(advanced, encoded=encoded)
+            return changed
+
+    def _merged_snapshot(self, checked, projection, records):
+        """The snapshot ``protocol.make_snapshot`` builds, without re-walking.
+
+        The stored chain and projection were fully validated; the pull's
+        records continue that chain from its exact cursor and its resources
+        passed the same row rules as a partial projection.  What remains is
+        what only the whole projection can break - its required resources and
+        the cross-resource rules (conversations and their messages, the
+        handoff alias, role scopes and the project, agents and the persona
+        registry) - checked by the protocol's own full validation on the
+        merged projection without the rows of the row-local resources.  The
+        JSON bounds of the whole are enforced by the write's single pass.
+        """
+        scope = protocol.validate_scope(self.scope)
+        visibility = protocol.validate_visibility_fingerprint(
+            self.visibility_fingerprint)
+        cursor = protocol.validate_cursor(checked["next_cursor"])
+        row_local = _ROW_LOCAL_PROJECTION_RESOURCES \
+            if getattr(protocol, "PROJECTION_SCHEMA_VERSION", None) \
+            == _ROW_LOCAL_CHECKED_PROJECTION_SCHEMA else frozenset()
+        shape = {
+            name: [] if name in row_local and isinstance(value, list)
+            else value
+            for name, value in projection.items()}
+        try:
+            protocol.validate_projection_for_capabilities(
+                shape, scope, self.projection_capabilities)
+        except protocol.SyncProtocolError as error:
+            # Report a refusal as the former two-step install did: a rule of
+            # the identity projection as a failed merge (raised here and
+            # wrapped by the caller), a rule of the negotiated resources as a
+            # failed install of the merged snapshot.
+            protocol.validate_identity_projection(shape, scope)
+            error_class = OfflineSchemaCompatibilityError \
+                if protocol.is_schema_compatibility_error(error) \
+                else OfflineMirrorError
+            raise error_class(
+                "identity snapshot failed schema-v1/projection-v%d "
+                "validation: %s" % (
+                    self.projection_capabilities["schema_version"], error)
+                ) from error
+        return {
+            "format": protocol.SNAPSHOT_FORMAT,
+            "schema_version": protocol.SCHEMA_VERSION,
+            "scope": scope,
+            "visibility_fingerprint": visibility,
+            "generated_at": checked["generated_at"],
+            "cursor": cursor,
+            "records": records,
+            "projection": projection,
+            # The digest make_snapshot stores, by the protocol's own function.
+            "projection_sha256": protocol._sha256(projection),
+        }
+
+    def _record_verified_current_locked(self, wrapper):
+        """The sync-state update of an install, for a mirror found current.
+
+        The host has just confirmed the stored content, so the confirmation
+        time is recorded as before (the former code rewrote the mirror with
+        a new ``verified_at``); the mirror file itself is not rewritten and
+        :meth:`convergence_proof` reports the later of the two times.
+        """
+        state = self._read_state_locked()
+        state.update({
+            "mirror_stale": False,
+            "mirror_verified_at": _utc_now(),
+            "last_verified_remote_cursor": _json_copy(
+                wrapper["snapshot"]["cursor"]),
+            "last_reset_reason": None,
+        })
+        if state.get("mode") in {"uninitialized", "offline_uninitialized"}:
+            state["mode"] = "online"
+        self._write_state_locked(state)
 
     @staticmethod
     def _is_unavailable(error):
@@ -2237,7 +2775,8 @@ class OfflineProjectSync:
                 result = self._remote_pull(remote, cursor, resources=small)
                 if result["status"] != "ok":
                     return changed, result
-                changed = self._install_pull_result(result) or changed
+                changed = self._install_pull_result(
+                    result, _prevalidated=True) or changed
                 if not result["has_more"]:
                     break
                 with self._locked():
@@ -2257,7 +2796,8 @@ class OfflineProjectSync:
                     # and drain the new window first.
                     stable = False
                     break
-                changed = self._install_pull_result(single) or changed
+                changed = self._install_pull_result(
+                    single, _prevalidated=True) or changed
             if stable:
                 return changed, result
             with self._locked():
@@ -2331,7 +2871,8 @@ class OfflineProjectSync:
                 changed = True
                 continue
             if not installed:
-                changed = self._install_pull_result(result) or changed
+                changed = self._install_pull_result(
+                    result, _prevalidated=True) or changed
             if not result["has_more"]:
                 if result["next_cursor"] != result["head_cursor"]:
                     # ``has_more`` is sequence-based, so a server can announce
@@ -2566,7 +3107,8 @@ class OfflineProjectSync:
 
     def convergence_proof(self):
         with self._locked():
-            wrapper = self._load_mirror_locked()
+            entry = self._mirror_entry_locked(content=False)
+            wrapper, head = entry.header, entry.cursor
             state = self._read_state_locked()
             _, projected = self._journal_locked()
             awaiting = tuple(
@@ -2578,6 +3120,18 @@ class OfflineProjectSync:
                 and not awaiting and not projected["ready"]
                 and not projected["blocked"] and not projected["conflicts"]
                 and not projected["unresolved_ambiguous"])
+            verified_at = wrapper["verified_at"]
+            confirmed_at = state.get("mirror_verified_at")
+            if confirmed_at \
+                    and state.get("last_verified_remote_cursor") == head \
+                    and _later_timestamp(confirmed_at, verified_at) \
+                    and entry.signature is not None \
+                    and _timestamp_after_ns(confirmed_at, entry.signature[4]):
+                # This client confirmed the same head with the host after
+                # this very file was put in place (a pull that brought
+                # nothing new).  A file placed after the confirmation keeps
+                # its own time.
+                verified_at = confirmed_at
             proof = ConvergenceProof(
                 normalized_server_url=self.normalized_server_url,
                 storage_key=self.storage_key,
@@ -2585,9 +3139,9 @@ class OfflineProjectSync:
                 projection_capabilities=_json_copy(
                     wrapper["projection_capabilities"]),
                 visibility_fingerprint=wrapper["visibility_fingerprint"],
-                cursor=_json_copy(wrapper["snapshot"]["cursor"]),
+                cursor=_json_copy(head),
                 snapshot_sha256=wrapper["snapshot_sha256"],
-                mirror_verified_at=wrapper["verified_at"],
+                mirror_verified_at=verified_at,
                 mirror_stale=mirror_stale,
                 convergence_awaiting_receipts=awaiting,
                 own_canonical_events_observed=observed,
@@ -2607,8 +3161,8 @@ class OfflineProjectSync:
             cursor = protocol.make_cursor(0, protocol.GENESIS_HASH, 0)
             proof = None
             if self.has_mirror():
-                wrapper = self._load_mirror_locked()
-                cursor = _json_copy(wrapper["snapshot"]["cursor"])
+                _, head = self._mirror_header_locked()
+                cursor = _json_copy(head)
                 mirror_valid = True
             pending_count = len(projected["ready"]) + len(projected["blocked"])
             mode = state.get("mode") or "uninitialized"
@@ -2728,29 +3282,31 @@ class OfflineProjectSync:
 
     def read_section(self, section, include_pending=False):
         name = str(section or "").strip().lower().replace("-", "_")
-        snapshot = self.local_snapshot()
-        projection = snapshot["projection"]
-        if name in {"history", "events", "ledger"}:
-            value = [record["event"] for record in snapshot["records"]
-                     if record["kind"] == "event"]
-            resource = "events"
-        elif name in {"chain", "records"}:
-            value = snapshot["records"]
-            resource = "records"
-        else:
-            resource = _RESOURCE_ALIASES.get(name)
-            if resource is None:
-                raise OfflineMirrorError(
-                    "unknown identity mirror section %r" % section)
-            value = projection.get(resource)
-            if resource in {
-                    "handoffs", "identity_handoffs", "project_handoffs"} \
-                    and name in {
-                        "handoff", "identity_handoff", "project_handoff",
-                        "shared_handoff",
-                    }:
-                value = value[-1] if value else None
-        copied = _json_copy(value)
+        with self._locked():
+            snapshot = self._current_snapshot_locked()
+            projection = snapshot["projection"]
+            if name in {"history", "events", "ledger"}:
+                value = [record["event"] for record in snapshot["records"]
+                         if record["kind"] == "event"]
+                resource = "events"
+            elif name in {"chain", "records"}:
+                value = snapshot["records"]
+                resource = "records"
+            else:
+                resource = _RESOURCE_ALIASES.get(name)
+                if resource is None:
+                    raise OfflineMirrorError(
+                        "unknown identity mirror section %r" % section)
+                value = projection.get(resource)
+                if resource in {
+                        "handoffs", "identity_handoffs", "project_handoffs"} \
+                        and name in {
+                            "handoff", "identity_handoff", "project_handoff",
+                            "shared_handoff",
+                        }:
+                    value = value[-1] if value else None
+            # Copy only the section asked for, never the whole snapshot.
+            copied = _verified_copy(value)
         if not include_pending:
             return copied
         return {

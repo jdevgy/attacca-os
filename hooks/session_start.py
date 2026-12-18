@@ -46,6 +46,18 @@ WATCHER_ATTENTION_PAGE_SIZE = 25
 WATCHER_INBOX_MAX_PAGES = 20
 WATCHER_INBOX_MAX_BYTES = 1024 * 1024
 WATCHER_WAKE_SECONDS = 5
+# While one pass of the daemon loop runs long (the first full validation of a
+# large verified mirror, a long sync), a helper thread keeps the heartbeat
+# fresh - but only while the loop keeps making progress.  It beats when the
+# loop's own last heartbeat is WATCHER_BUSY_HEARTBEAT_SECONDS old and the loop
+# began or ended one subscription's tick less than
+# WATCHER_PROGRESS_STALL_SECONDS ago.  A dead daemon beats no more (the
+# helper dies with it), and a loop stuck in one tick for longer than that
+# stops the beats, so readers still find it stale (wait_for_change.py's
+# HEARTBEAT_TTL_SECONDS after the last beat).
+WATCHER_BUSY_HEARTBEAT_SECONDS = 30
+WATCHER_BUSY_HEARTBEAT_CHECK_SECONDS = 5
+WATCHER_PROGRESS_STALL_SECONDS = 300
 # A lifecycle hook in another session, or a second daemon, atomically
 # replaces the private watcher state while this process is opening it.
 # That rename is benign, not tampering, so the open is retried a bounded
@@ -4143,7 +4155,8 @@ def _watcher_activate_identity_sync(status, config, transport=None,
             adapter = _watcher_build_offline_adapter(entry)
             if adapter is not None:
                 _watcher_validated_convergence(
-                    entry, adapter, require_online=False)
+                    entry, adapter, require_online=False,
+                    need_snapshot=False)
         except Exception:
             # A missing/stale mirror is repaired only by another authenticated
             # full snapshot. No data is synthesized from legacy exports.
@@ -4158,7 +4171,7 @@ def _watcher_activate_identity_sync(status, config, transport=None,
         proof, _, _ = _watcher_validated_convergence(
             (_watcher_subscription_entry(
                 status, config, runtime=runtime)[1]),
-            adapter, require_online=False)
+            adapter, require_online=False, need_snapshot=False)
         _watcher_wake_subscription(key, "sync_activated")
     except Exception as caught:
         error = _trim(caught, 240)
@@ -5317,7 +5330,8 @@ def _watcher_queue_error(key, entry, err, now, offline_status=None,
     if offline_adapter is not None:
         try:
             proof, _, validated_status = _watcher_validated_convergence(
-                entry, offline_adapter, require_online=False)
+                entry, offline_adapter, require_online=False,
+                need_snapshot=False)
             offline_status = validated_status
         except Exception:
             # A malformed/mismatched adapter must never turn a connection
@@ -5441,7 +5455,7 @@ def _watcher_queue_sync_result(key, entry, result, adapter_status, now,
         if any(not isinstance(item, str) or not item for item in rows):
             raise RuntimeError("offline sync mutation ids must be strings")
     proof, _, validated_status = _watcher_validated_convergence(
-        entry, offline_adapter, require_online=False)
+        entry, offline_adapter, require_online=False, need_snapshot=False)
     if adapter_status != validated_status:
         raise RuntimeError("sync result status changed before proof validation")
     observed = list(proof["own_canonical_events_observed"])
@@ -5923,7 +5937,8 @@ def _watcher_tick(key, now=None, delta_loader=None, notifier=None,
                 notifier=notifier)
             sync_proof, _, adapter_status = \
                 _watcher_validated_convergence(
-                    entry, adapter, require_online=False)
+                    entry, adapter, require_online=False,
+                    need_snapshot=False)
         except Exception as err:
             _watcher_queue_error(
                 key, entry, err, now, offline_status=adapter_status,
@@ -6887,12 +6902,72 @@ def _rearm_latched_subscriptions(source="daemon_start"):
     return rearmed
 
 
+class _WatcherPulse:
+    """Progress marks of the daemon loop, read by its busy-heartbeat helper.
+
+    Marks use the monotonic clock; plain float stores are atomic under the
+    interpreter lock.  ``write_lock`` makes the helper's last write finish
+    before the loop records that the daemon stopped.
+    """
+
+    def __init__(self):
+        now = time.monotonic()
+        self.progress_at = now
+        self.heartbeat_at = now
+        self.stopped = threading.Event()
+        self.write_lock = threading.Lock()
+
+    def progress(self):
+        self.progress_at = time.monotonic()
+
+    def beat_written(self):
+        self.heartbeat_at = time.monotonic()
+
+    def busy_beat_due(self, now=None):
+        now = time.monotonic() if now is None else now
+        return (now - self.heartbeat_at >= WATCHER_BUSY_HEARTBEAT_SECONDS
+                and now - self.progress_at < WATCHER_PROGRESS_STALL_SECONDS)
+
+
+def _watcher_busy_heartbeat(pulse, nonce, plugin_root, launch_identity,
+                            clock):
+    """Helper thread: beat while one long loop pass still makes progress."""
+    while not pulse.stopped.wait(WATCHER_BUSY_HEARTBEAT_CHECK_SECONDS):
+        if not pulse.busy_beat_due():
+            continue
+        with pulse.write_lock:
+            if pulse.stopped.is_set():
+                return
+            try:
+                _watcher_mark_daemon(
+                    nonce, plugin_root, launch_identity=launch_identity,
+                    running=True,
+                    heartbeat_at=datetime.now(timezone.utc).isoformat(),
+                    heartbeat_at_epoch=clock(),
+                    heartbeat_source="busy_loop")
+                pulse.beat_written()
+            except Exception as error:
+                _watcher_daemon_log(
+                    "busy heartbeat skipped: %s: %s" % (
+                        type(error).__name__, _trim(error, 200)))
+
+
 def _watcher_daemon_loop(plugin_root, nonce, wait=None, clock=None,
                          max_ticks=None, offline_factory=None,
-                         remote_factory=None, launch_identity=None):
-    """Poll every registered checkout independently while holding one flock."""
+                         remote_factory=None, launch_identity=None,
+                         busy_heartbeat=None):
+    """Poll every registered checkout independently while holding one flock.
+
+    ``busy_heartbeat`` (default: on for the real daemon, which is the call
+    without an injected ``wait``) starts the helper described at
+    WATCHER_BUSY_HEARTBEAT_SECONDS.
+    """
     launch_identity = dict(
         launch_identity or _watcher_launch_identity_for_root(plugin_root))
+    if busy_heartbeat is None:
+        busy_heartbeat = wait is None
+    pulse = _WatcherPulse()
+    helper = None
     wake_event = None
     previous_wake_handler = None
     wake_signal = getattr(signal, "SIGUSR1", None)
@@ -6933,6 +7008,13 @@ def _watcher_daemon_loop(plugin_root, nonce, wait=None, clock=None,
             nonce, plugin_root, launch_identity=launch_identity, running=True,
             started_at=datetime.now(timezone.utc).isoformat(),
             heartbeat_at_epoch=clock())
+        pulse.beat_written()
+        if busy_heartbeat:
+            helper = threading.Thread(
+                target=_watcher_busy_heartbeat,
+                args=(pulse, nonce, plugin_root, launch_identity, clock),
+                name="attacca-watcher-busy-heartbeat", daemon=True)
+            helper.start()
         try:
             # Daemon start is one of the explicit repair points: drop
             # stale-root and duplicate registrations (never one whose outbox
@@ -6960,6 +7042,7 @@ def _watcher_daemon_loop(plugin_root, nonce, wait=None, clock=None,
             prune = None
             state = {}
             keys = []
+            pulse.progress()
             try:
                 prune = _prune_missing_watcher_subscriptions(now=clock())
                 state = _read_state(path)
@@ -6970,7 +7053,11 @@ def _watcher_daemon_loop(plugin_root, nonce, wait=None, clock=None,
                         options["offline_factory"] = offline_factory
                     if remote_factory is not None:
                         options["remote_factory"] = remote_factory
-                    _watcher_tick(key, now=clock(), **options)
+                    pulse.progress()
+                    try:
+                        _watcher_tick(key, now=clock(), **options)
+                    finally:
+                        pulse.progress()
             except WatcherStateBusyError as error:
                 _watcher_daemon_log(
                     "tick skipped, private watcher state stayed busy: %s: %s"
@@ -6983,6 +7070,7 @@ def _watcher_daemon_loop(plugin_root, nonce, wait=None, clock=None,
                 "running": True,
                 "heartbeat_at": datetime.now(timezone.utc).isoformat(),
                 "heartbeat_at_epoch": clock(),
+                "heartbeat_source": "loop",
             }
             if prune is not None:
                 prior_pruned = ((state.get("daemon") or {}).get(
@@ -6999,6 +7087,7 @@ def _watcher_daemon_loop(plugin_root, nonce, wait=None, clock=None,
                 _watcher_mark_daemon(
                     nonce, plugin_root, launch_identity=launch_identity,
                     **heartbeat)
+                pulse.beat_written()
             except WatcherStateBusyError as error:
                 _watcher_daemon_log(
                     "heartbeat skipped, private watcher state stayed busy: "
@@ -7010,6 +7099,10 @@ def _watcher_daemon_loop(plugin_root, nonce, wait=None, clock=None,
                 wake_event.clear()
         return {"ok": True, "ticks": ticks}
     finally:
+        with pulse.write_lock:
+            pulse.stopped.set()
+        if helper is not None:
+            helper.join(timeout=10)
         def stopped(state):
             daemon = state.get("daemon") or {}
             if daemon.get("nonce") == nonce:
@@ -8779,6 +8872,22 @@ def _watcher_activate_after_mcp(status, config, snapshot, runtime=None):
                 "error": _trim(error, 240)}
 
 
+def _watcher_native_offline_adapter(adapter, offline):
+    """True only for this plugin image's own OfflineProjectSync instance.
+
+    That adapter builds its convergence proof from the stored mirror it has
+    verified itself: fully (wrapper, schema-v1 snapshot, chain, projection,
+    capabilities, digest) on the first read in this process and again after
+    any change of the file by anyone else, and from the exact canonical
+    encoding of what it wrote.  Its proof's snapshot digest and cursor
+    therefore describe the verified local snapshot by construction.
+    Re-validating a copy of that snapshot here repeated three full passes
+    over the whole mirror per call.  Any other adapter (an injected one) is
+    still validated in full below.
+    """
+    return type(adapter) is getattr(offline, "OfflineProjectSync", None)
+
+
 def _watcher_accept_synced_identity(entry, adapter):
     """Validate and copy a capability/visibility rebind after hosted sync.
 
@@ -8787,6 +8896,10 @@ def _watcher_accept_synced_identity(entry, adapter):
     new pair is accepted only when the proof and local snapshot agree, the
     server/project/human principal are stable, and the exact MCP-verified
     actor, role, and actor type are unchanged.
+
+    For the native adapter the returned snapshot carries only the projection
+    resource its one caller reads (``conversations``); see
+    :func:`_watcher_native_offline_adapter`.
     """
     if adapter is None or not isinstance(entry, dict):
         raise RuntimeError("offline sync adapter/subscription is unavailable")
@@ -8815,17 +8928,21 @@ def _watcher_accept_synced_identity(entry, adapter):
         proof["projection_capabilities"])
     visibility = protocol.validate_visibility_fingerprint(
         proof["visibility_fingerprint"])
-    snapshot = protocol.validate_snapshot(
-        snapshot_method(), expected_scope=scope,
-        expected_visibility=visibility)
-    protocol.validate_projection_for_capabilities(
-        snapshot["projection"], scope, capabilities)
-    digest = hashlib.sha256(
-        protocol.canonical_json_bytes(snapshot)).hexdigest()
-    if proof["snapshot_sha256"] != digest \
-            or proof["cursor"] != snapshot["cursor"]:
-        raise RuntimeError(
-            "synced capability proof does not describe the local snapshot")
+    if _watcher_native_offline_adapter(adapter, offline):
+        snapshot = {"projection": {
+            "conversations": adapter.read_section("conversations")}}
+    else:
+        snapshot = protocol.validate_snapshot(
+            snapshot_method(), expected_scope=scope,
+            expected_visibility=visibility)
+        protocol.validate_projection_for_capabilities(
+            snapshot["projection"], scope, capabilities)
+        digest = hashlib.sha256(
+            protocol.canonical_json_bytes(snapshot)).hexdigest()
+        if proof["snapshot_sha256"] != digest \
+                or proof["cursor"] != snapshot["cursor"]:
+            raise RuntimeError(
+                "synced capability proof does not describe the local snapshot")
     status = _watcher_adapter_status(adapter)
     if status.get("scope") not in (None, scope) \
             or status.get("visibility_fingerprint") not in (None, visibility) \
@@ -8845,8 +8962,15 @@ def _watcher_accept_synced_identity(entry, adapter):
     return rebound, proof, snapshot, status
 
 
-def _watcher_validated_convergence(entry, adapter, require_online=False):
-    """Bind a core proof to the exact subscription and on-disk snapshot."""
+def _watcher_validated_convergence(entry, adapter, require_online=False,
+                                   need_snapshot=True):
+    """Bind a core proof to the exact subscription and on-disk snapshot.
+
+    A caller that discards the snapshot passes ``need_snapshot=False``; for
+    the native adapter the snapshot is then neither copied nor re-validated
+    (see :func:`_watcher_native_offline_adapter`) and None is returned in its
+    place.  Every other case validates exactly as before.
+    """
     if adapter is None or not isinstance(entry, dict):
         raise RuntimeError("offline sync adapter/subscription is unavailable")
     protocol, offline, _ = _watcher_sync_modules()
@@ -8870,22 +8994,26 @@ def _watcher_validated_convergence(entry, adapter, require_online=False):
     if proof["visibility_fingerprint"] != visibility:
         raise RuntimeError(
             "convergence proof visibility differs from the subscription")
-    try:
-        snapshot = protocol.validate_snapshot(
-            snapshot_method(), expected_scope=scope,
-            expected_visibility=visibility)
-        protocol.validate_projection_for_capabilities(
-            snapshot["projection"], scope, capabilities)
-    except Exception as error:
-        raise RuntimeError(
-            "offline identity snapshot failed protocol validation: %s" %
-            error) from error
-    digest = hashlib.sha256(
-        protocol.canonical_json_bytes(snapshot)).hexdigest()
-    if proof["snapshot_sha256"] != digest \
-            or proof["cursor"] != snapshot["cursor"]:
-        raise RuntimeError(
-            "convergence proof does not describe the validated local snapshot")
+    if not need_snapshot and _watcher_native_offline_adapter(adapter, offline):
+        snapshot = None
+    else:
+        try:
+            snapshot = protocol.validate_snapshot(
+                snapshot_method(), expected_scope=scope,
+                expected_visibility=visibility)
+            protocol.validate_projection_for_capabilities(
+                snapshot["projection"], scope, capabilities)
+        except Exception as error:
+            raise RuntimeError(
+                "offline identity snapshot failed protocol validation: %s" %
+                error) from error
+        digest = hashlib.sha256(
+            protocol.canonical_json_bytes(snapshot)).hexdigest()
+        if proof["snapshot_sha256"] != digest \
+                or proof["cursor"] != snapshot["cursor"]:
+            raise RuntimeError(
+                "convergence proof does not describe the validated local "
+                "snapshot")
     adapter_status = _watcher_adapter_status(adapter)
     status_proof = adapter_status.get("convergence_proof")
     if status_proof is not None and status_proof != proof:

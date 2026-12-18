@@ -11,6 +11,26 @@ history by a `Release x.y.z` commit that also bumps `VERSION` in `attacca.py`;
 where a release has no such commit that is noted on the entry. There are no
 Git tags in this repository, so versions are dated by their bump commit.
 
+## [Unreleased]
+
+### Fixed
+
+- Stop the watcher from re-reading and rewriting a large offline mirror on
+  every poll. A process validates an identity mirror in full once and then
+  trusts it while the file's device, inode, size and modification and change
+  times are unchanged; a file replaced, touched or edited in place by another
+  process is validated in full again, and a corrupt file is refused with the
+  same errors as before. A pull with nothing new no longer rewrites the
+  mirror: it records the confirmation time in the sync state, and the
+  convergence proof reports it. An advance validates the merged projection
+  once and writes the file once, in one pass, with the same bytes as before.
+  The watcher's convergence check no longer copies and re-validates the
+  snapshot when it does not use it.
+- Keep the daemon's heartbeat fresh during a long loop pass that is still
+  making progress: a helper thread beats every 30 seconds, stops beating once
+  the loop has made no progress for five minutes, and never writes after the
+  daemon's stop record.
+
 ## [0.5.16] - 2026-12-18
 
 ### Fixed
