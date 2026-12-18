@@ -101,6 +101,22 @@ Related properties worth knowing:
   rebinding. Behind a TLS-terminating proxy that sends
   `X-Forwarded-Proto: https`, an `https` `Origin` for an allowed host name is
   accepted.
+- Raw file uploads are restricted to the attachment route and require the
+  non-simple `X-Attacca-Upload: 1` header. Browser session CSRF and local-mode
+  Host/Origin checks still apply. File size is checked before reading the
+  body; filenames, extension/MIME agreement and format signatures are checked
+  before storage. Downloads force attachment handling, disable sniffing and
+  caching, and recheck current conversation access.
+- File validation is not malware scanning. Treat downloaded files as
+  untrusted. Active web formats and executable/archive formats are excluded
+  from the configurable allowlist. The server owner can set a maximum from
+  1 byte to 64 MiB; the default is 10 MiB. At most ten files may be attached
+  to one message.
+- Group chats enforce current registered-role access. Direct chats admit
+  only their two exact participants, without a Director override. Server
+  operators and authorized administrative backups can still read stored
+  data; chats and files are not end-to-end encrypted. In no-login mode these
+  policies coordinate trusted clients and do not authenticate actor headers.
 - Accounts created while login is off receive membership in every existing
   workspace, and turning login on from login-free mode gives the owner and
   every active administrator membership in each workspace they have no

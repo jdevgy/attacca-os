@@ -230,7 +230,7 @@ class IdentityProjectionProtocolTests(unittest.TestCase):
 
     def test_older_explicit_v2_offer_keeps_its_smaller_resource_shape(self):
         old_resources = [
-            item for item in self.capabilities["resources"]
+            item for item in protocol.make_projection_capabilities(2)["resources"]
             if item not in {
                 "identity_handoffs", "role_scopes", "project_handoffs"}
         ]
@@ -239,6 +239,8 @@ class IdentityProjectionProtocolTests(unittest.TestCase):
         self.assertNotIn("identity_handoffs", negotiated["resources"])
         self.assertNotIn("role_scopes", negotiated["resources"])
         self.assertNotIn("project_handoffs", negotiated["resources"])
+        self.assertNotIn("conversations", negotiated["resources"])
+        self.assertNotIn("conversation_messages", negotiated["resources"])
 
         # Current clients also tolerate an older server omitting optional new
         # fields, while still rejecting any non-empty project-global handoff

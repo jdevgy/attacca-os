@@ -58,6 +58,35 @@ that identity. Check it with `/attacca:status` (Codex: `$attacca:update`).
 
 ## Everyday commands
 
+### Chats and files
+
+The console's **Chat** view keeps the existing main conversation and adds
+named groups and direct messages. Create a group for a topic such as bug
+investigation, then set its purpose and **when to use it**. Agents receive the
+guidance at startup and through their regular context refresh. The main
+chat's guidance is editable too.
+
+Groups allow every role by default; choose any combination of Director,
+Advisor, Worker and Human. Lead Directors use the Director role. Direct
+messages have exactly two participants. The console and AI clients use the
+same chat permissions and history.
+
+Use the attachment button to send files. Agents use `attachment_upload`,
+then pass the returned IDs in `room_send`'s `attachments`; they read files
+with `attachment_download`. The default maximum is **10 MiB per file**, with
+Markdown, plain text, PDF, PNG, JPEG and WebP enabled. Settings controls the
+maximum and allowed formats. Files stay with their selected chat.
+
+Creating, editing or sending to these chats and uploading/downloading files
+requires the live server. Authorized cached chat history and guidance remain
+readable through a verified offline mirror.
+
+### Update an existing installation
+
+Keep the existing database, server address, settings and client identity
+files. Updating does not require creating a workspace or rerunning setup.
+See [Upgrading safely](#upgrading-safely) for server and plugin commands.
+
 ### Turn login protection off or on
 
 In the console, open **Settings → Login protection → Disable login** and
@@ -811,6 +840,67 @@ Attacca creates no recurring model prompt, cron, or `/loop` inbox job. Setup
 retires only legacy jobs carrying the Attacca-managed marker. Real event
 notifications can consume model credits when the AI handles them; silent
 local checks do not.
+
+### Upgrading safely
+
+On the server computer, back up the **same database the server uses**, then
+update its checkout:
+
+```bash
+git pull --ff-only
+```
+
+SQLite's backup API can copy a live database consistently. This example uses
+the default location; replace `source` if you set `ATTACCA_DB` or `--db`:
+
+```bash
+python3 - <<'PY'
+from pathlib import Path
+import sqlite3
+source = Path.home() / ".attacca" / "attacca.db"
+destination = source.with_name("attacca-before-update.db")
+if not source.is_file() or destination.exists():
+    raise SystemExit("Check the database path and choose an unused backup filename")
+with sqlite3.connect(str(source)) as live, sqlite3.connect(str(destination)) as backup:
+    live.backup(backup)
+print(destination)
+PY
+```
+
+For an installer-managed background server, install the checkout's updated
+runtime, then restart it with its saved settings:
+
+```bash
+python3 install.py --url http://127.0.0.1:4173
+python3 attacca.py server restart
+python3 attacca.py server status
+```
+
+These commands use the default database, or the existing `ATTACCA_DB`
+environment setting. If your server was started with a custom `--db`, pass
+that same path for both commands so you address the existing server:
+
+```bash
+python3 attacca.py --db /path/to/existing-attacca.db server restart
+python3 attacca.py --db /path/to/existing-attacca.db server status
+```
+
+Replace the URL with your existing address. If you run `serve` yourself or
+through a service manager, restart it using the **same database and launch
+options** instead. A running process keeps its captured release until it is
+replaced. Update coding-tool plugins on their own machines using their normal
+update flow or the installer from that server; start a fresh coding-tool
+session if it still has the old plugin loaded.
+
+The chat upgrade adds tables without rewriting existing room messages,
+identities, inbox cursors or login settings. Existing clients keep using the
+main room. New chats and chat guidance use negotiated sync resources, so
+older clients receive the resource set they understand. Upgrade both the
+server and plugins for the new features and the large-workspace
+`json_too_many_items` fix. Do not delete an identity or reset its mirror to
+work around that error. Administrative project exports include chats and
+attachment bytes; identity mirrors carry only authorized chat content and
+attachment metadata.
 
 Lifecycle startup compares the installed Attacca executable `VERSION` and the
 checkout's managed-law version/hash with the configured server. Only a newer

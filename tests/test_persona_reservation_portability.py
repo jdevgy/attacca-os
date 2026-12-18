@@ -357,7 +357,7 @@ class PersonaReservationSyncTests(unittest.TestCase):
         self.assertIn(
             "persona_reservations", self.capabilities["resources"])
         prior_resources = [
-            resource for resource in self.capabilities["resources"]
+            resource for resource in protocol.make_projection_capabilities(2)["resources"]
             if resource not in {"persona_reservations", "project_handoffs"}]
         prior = protocol.make_projection_capabilities(2, prior_resources)
         self.assertNotIn(
@@ -502,7 +502,7 @@ class PersonaReservationSyncTests(unittest.TestCase):
             current["projection"]["persona_reservations"][0][
                 "persona_name"], "Gibbs")
         prior = protocol.make_projection_capabilities(2, [
-            resource for resource in self.capabilities["resources"]
+            resource for resource in protocol.make_projection_capabilities(2)["resources"]
             if resource not in {"persona_reservations", "project_handoffs"}])
         older = engine.snapshot(
             self.scope, projection_capabilities=prior)

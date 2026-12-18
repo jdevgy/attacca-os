@@ -15,6 +15,7 @@ export.  The deterministic ZIP contains the JSON export plus two convenient
 artifacts: ``ledger.ndjson`` and ``full-log.txt``.
 """
 
+import base64
 import hashlib
 import io
 import json
@@ -540,7 +541,77 @@ def _snapshot_at(sections):
     return max(timestamps) if timestamps else None
 
 
-def build_project_export(conn, project_id, log_renderer=None):
+def _verify_private_messages(rows, events, project_id):
+    event_index = {event["event_id"]: event for event in events
+                   if event.get("event_type") == "conversation.message"}
+    seen = set()
+    for row in rows:
+        if not isinstance(row, dict) or row.get("project_id") != project_id:
+            raise ProjectExportError("private message is outside this project")
+        event_id = row.get("event_id")
+        event = event_index.get(event_id)
+        if event is None or event_id in seen:
+            raise ProjectExportError("private message ledger reference is invalid")
+        seen.add(event_id)
+        try:
+            payload = json.loads(row["payload_json"])
+        except (KeyError, TypeError, ValueError):
+            raise ProjectExportError("private message payload is invalid") from None
+        reference = event.get("payload") or {}
+        if not isinstance(payload, dict) or payload.get("conversation_id") != row.get("conversation_id") \
+                or reference.get("conversation_id") != row.get("conversation_id") \
+                or reference.get("payload_sha256") != _sha256(_canonical_json(payload).encode("utf-8")):
+            raise ProjectExportError("private message integrity check failed")
+    if seen != set(event_index):
+        raise ProjectExportError("private message content is missing from the backup")
+
+
+def _verify_chat_attachments(project_export, events, project_id):
+    files = {}
+    for row in project_export.get("chat_attachments") or []:
+        if not isinstance(row, dict) or row.get("project_id") != project_id:
+            raise ProjectExportError("attachment is outside this project")
+        ident = row.get("attachment_id")
+        if not isinstance(ident, str) or ident in files:
+            raise ProjectExportError("duplicate or invalid attachment")
+        try:
+            content = base64.b64decode(row["content_base64"], validate=True)
+        except (KeyError, TypeError, ValueError):
+            raise ProjectExportError("invalid attachment backup bytes") from None
+        if len(content) != row.get("size_bytes") or _sha256(content) != row.get("sha256"):
+            raise ProjectExportError("attachment backup integrity mismatch")
+        files[ident] = row
+    private = {row["event_id"]: json.loads(row["payload_json"])
+               for row in project_export.get("conversation_messages") or []}
+    expected_links = set()
+    for event in events:
+        if event.get("event_type") not in ("room.message", "conversation.message"):
+            continue
+        payload = private.get(event["event_id"], event.get("payload") or {})
+        for reference in payload.get("attachments") or []:
+            if not isinstance(reference, dict):
+                raise ProjectExportError("invalid message attachment reference")
+            ident = reference.get("attachment_id")
+            file = files.get(ident)
+            if file is None:
+                raise ProjectExportError("message attachment is missing from the backup")
+            for key in ("project_id", "conversation_id", "filename", "content_type", "size_bytes", "sha256"):
+                if reference.get(key) != file.get(key):
+                    raise ProjectExportError("attachment differs from its ledger-bound metadata")
+            expected_links.add((ident, event["event_id"]))
+    actual_links = set()
+    for link in project_export.get("chat_attachment_links") or []:
+        if not isinstance(link, dict) or link.get("project_id") != project_id:
+            raise ProjectExportError("attachment link is outside this project")
+        pair = (link.get("attachment_id"), link.get("event_id"))
+        if pair in actual_links:
+            raise ProjectExportError("duplicate attachment link")
+        actual_links.add(pair)
+    if actual_links != expected_links:
+        raise ProjectExportError("attachment backup links do not match messages")
+
+
+def build_project_export(conn, project_id, log_renderer=None, include_chat=True):
     """Build a deterministic, JSON-serializable project snapshot.
 
     ``log_renderer`` may be ``attacca.render_log_line``.  Any events that the
@@ -685,6 +756,19 @@ def build_project_export(conn, project_id, log_renderer=None):
             (project_id,),
         )
         cloud_context = cloud_context_rows[0] if cloud_context_rows else None
+        chat_sections = {}
+        if include_chat:
+            # Administrative backups include private content. Identity sync
+            # explicitly opts out and builds its own current-ACL projection.
+            for table in ("conversations", "conversation_messages", "chat_attachments", "chat_attachment_links"):
+                rows = _optional_rows(conn, tables, table,
+                    "SELECT * FROM %s WHERE project_id=? ORDER BY rowid" % table,
+                    (project_id,))
+                if table == "chat_attachments":
+                    for item in rows:
+                        item["content_base64"] = base64.b64encode(item.pop("content")).decode("ascii")
+                chat_sections[table] = rows
+            _verify_private_messages(chat_sections["conversation_messages"], events, project_id)
 
     full_log = _full_log(raw_events, log_renderer=log_renderer)
     room_messages = [
@@ -747,6 +831,10 @@ def build_project_export(conn, project_id, log_renderer=None):
         "message_disposition_baselines": disposition_baselines,
         "cloud_context": cloud_context,
     }
+    export_body.update(chat_sections)
+    if include_chat:
+        _verify_chat_attachments(export_body, events, project_id)
+    counts.update({key: len(value) for key, value in chat_sections.items()})
     manifest = {
         "format": EXPORT_FORMAT,
         "schema_version": EXPORT_SCHEMA_VERSION,
@@ -957,12 +1045,19 @@ def validate_project_export(project_export, require_valid_ledger=True):
         "inbox_cursors",
         "agent_clients", "message_dispositions",
         "message_disposition_baselines",
+        "conversations", "conversation_messages", "chat_attachments", "chat_attachment_links",
     )
     for section in collection_sections:
         if section in project_export \
                 and not isinstance(project_export.get(section), list):
             raise ProjectExportError(
                 "project export %s must be an array" % section)
+    _verify_private_messages(project_export.get("conversation_messages") or [], events, project_id)
+    _verify_chat_attachments(project_export, events, project_id)
+    for section in ("conversations", "conversation_messages", "chat_attachments", "chat_attachment_links"):
+        for row in project_export.get(section) or []:
+            if not isinstance(row, dict) or row.get("project_id") != project_id:
+                raise ProjectExportError("%s contains another project's data" % section)
     if "legacy_handoffs" in project_export:
         if project_export.get("handoffs") != \
                 project_export.get("legacy_handoffs"):

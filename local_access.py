@@ -167,7 +167,8 @@ def _authority(value):
     return host.lower(), 80 if port is None else port
 
 
-def validate_request(handler, require_loopback=False, allow_setup_token=True):
+def validate_request(handler, require_loopback=False, allow_setup_token=True,
+                     allow_raw_upload=False):
     """Validate Host, browser origin and first-run scope; never authenticate.
 
     Call for pending/local-mode routes and first-owner bootstrap. Protected
@@ -248,6 +249,14 @@ def validate_request(handler, require_loopback=False, allow_setup_token=True):
             raise LocalAccessError("local_access_denied: invalid Content-Length")
         if handler.command in ("POST", "PUT", "PATCH") or length:
             media_types = handler.headers.get_all("Content-Type") or []
+            # Only the file-upload route can opt into raw bytes. A mandatory
+            # non-simple header keeps browser forms/cross-site simple fetches
+            # from using text/plain as a JSON-only-write bypass. Host/Origin
+            # checks above and normal session CSRF checks still apply.
+            if allow_raw_upload and handler.command == "POST" \
+                    and _one_header(handler.headers, "X-Attacca-Upload") == "1" \
+                    and len(media_types) == 1:
+                return
             if len(media_types) != 1 or media_types[0].split(";", 1)[0].strip().lower() \
                     != "application/json":
                 raise LocalAccessError("local_access_denied: writes require application/json")

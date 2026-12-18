@@ -113,6 +113,8 @@ WATCHER_OPEN_DISPOSITIONS = frozenset({"deferred", "blocked", "claimed"})
 # per rule plus the fingerprint is enough to keep the law addressable.
 WATCHER_RULES_BANNER_FULL_EVERY = 10
 WATCHER_RULES_FINGERPRINT_CHARACTERS = 12
+CONVERSATION_GUIDANCE_MAX_BYTES = 24_000
+CONVERSATION_GUIDANCE_BANNER_MAX_BYTES = 12_000
 # A13 · Codex caps hook additionalContext at 65536 bytes and kills the hook
 # at 8s. Trim the lowest-priority brief sections to fit, and fall back to the
 # verified local mirror rather than emitting nothing when the live snapshot
@@ -3621,6 +3623,9 @@ def _watcher_rebind_delivery_identity(entry, actor_id):
                       "pending": [], "attention_ack_cursor": 0,
                       "pending_disposition_total": 0, "event_cursor": 0,
                       "event_cursor_initialized": False, "rendered": {}})
+        for field in ("conversation_guidance", "conversation_guidance_actor",
+                      "conversation_access_ids"):
+            entry.pop(field, None)
 
 
 def _watcher_reclassify_staged_attention(entry, snapshot):
@@ -4078,6 +4083,7 @@ def _watcher_install_sync_snapshot(key, entry, snapshot, previous_identity=None)
             "offline_convergence_awaiting_count": len(
                 proof["convergence_awaiting_receipts"]),
         })
+        _watcher_cache_conversation_guidance(current, checked["projection"])
         current.pop("auth_required", None)
         current.pop("auth_required_at", None)
         current.pop("last_auth_error_fingerprint", None)
@@ -4306,6 +4312,7 @@ def _watcher_event_delta(entry, after, opener=None):
 def _watcher_relevant_event(event):
     event_type = str(event.get("event_type") or "")
     return (event_type == "room.message" or
+            event_type.startswith("conversation.") or
             event_type.startswith("task.") or
             event_type.startswith("rule.") or
             event_type.startswith("cloud_context.") or
@@ -4374,9 +4381,20 @@ def _watcher_event_is_self(event, entry):
 
 def _watcher_attention_projection(value, entry):
     """Return one bounded, actor-private room row for durable delivery."""
-    is_event = value.get("event_type") == "room.message"
+    is_event = value.get("event_type") in ("room.message", "conversation.message")
     payload = value.get("payload") if is_event else value
     if not isinstance(payload, dict):
+        return None
+    if value.get("event_type") == "conversation.message" and (
+            "body" not in payload or not payload.get("conversation_id")):
+        # Opaque audit events trigger sync; only authorized hydrated messages
+        # or the hosted inbox can stage their private text.
+        return None
+    conversation_id = payload.get("conversation_id") or "main"
+    if is_event and conversation_id != "main" and \
+            "conversation_access_ids" in entry and \
+            conversation_id not in entry["conversation_access_ids"]:
+        # A verified sync may have revoked access after this feed was read.
         return None
     if is_event and _watcher_event_is_self(value, entry):
         return None
@@ -4421,6 +4439,8 @@ def _watcher_attention_projection(value, entry):
         "broadcast_to_everyone": everyone,
         "group_context": not (directed or everyone),
         "priority_attention": bool(directed or everyone or bridge),
+        **({"conversation_id": conversation_id} if conversation_id != "main" else {}),
+        **({"attachments": payload["attachments"]} if payload.get("attachments") else {}),
     }
 
 
@@ -4444,7 +4464,7 @@ def _watcher_merge_attention(entry, rows, acknowledged=False):
             existing["acknowledged"] = bool(
                 existing.get("acknowledged") or acked)
             continue
-        if row.get("event_type") == "room.message" and projected["seq"] <= ack_cursor:
+        if row.get("event_type") in ("room.message", "conversation.message") and projected["seq"] <= ack_cursor:
             # The raw ledger is history, not an unread inbox. A recovered
             # event cursor may lag the authenticated actor's hosted read
             # cursor by years; never resurrect absent acknowledged history.
@@ -4862,22 +4882,28 @@ def _watcher_attention_notice(status, config, runtime=None, consume=True,
         return None
 
     def recovery(row):
+        if row.get("conversation_id") not in (None, "", "main"):
+            return "call conversation_read with conversation_id=%s for the complete message" % row["conversation_id"]
         return "call room_read with since_seq=%s for the complete message" % (
             max(0, int(row.get("seq") or 0) - 1))
 
     def disposition_full(row, state):
         body, _ = _head_tail_text(
             row.get("body") or "", WATCHER_ROOM_BODY_LIMIT, recovery(row))
-        return "- [DISPOSITION REQUIRED%s] Event %s · Room #%s · %s · %s: %s" % (
+        conversation = " · conversation %s" % row["conversation_id"] \
+            if row.get("conversation_id") not in (None, "", "main") else ""
+        return "- [DISPOSITION REQUIRED%s] Event %s · Room #%s%s · %s · %s: %s" % (
             " · current=%s" % state if state else "",
             row.get("event_id") or row.get("message_key") or "?",
-            row.get("seq") or "?", row.get("msg_type") or "directive",
+            row.get("seq") or "?", conversation, row.get("msg_type") or "directive",
             row.get("actor") or "unknown", body)
 
     def mail_full(row, _state):
         labels = []
         if row.get("origin_project") or row.get("authority"):
             labels.append("BRIDGE")
+        if row.get("conversation_id") not in (None, "", "main"):
+            labels.append("CONVERSATION %s" % row["conversation_id"])
         if row.get("directed_to_you"):
             labels.append("YOUR ATTENTION")
         elif row.get("broadcast_to_everyone"):
@@ -4890,6 +4916,11 @@ def _watcher_attention_notice(status, config, runtime=None, consume=True,
             if row.get("authority") else ""
         body, _ = _head_tail_text(
             row.get("body") or "", WATCHER_ROOM_BODY_LIMIT, recovery(row))
+        if row.get("attachments"):
+            files, _ = _head_tail_text(
+                json.dumps(row["attachments"], ensure_ascii=False),
+                WATCHER_ROOM_BODY_LIMIT, recovery(row))
+            body += "\n  Attachments: " + files
         return "- [%s] Room #%s%s%s · %s · %s: %s" % (
             "][".join(labels), row.get("seq") or "?", source, authority,
             row.get("msg_type") or "chat", row.get("actor") or "unknown",
@@ -4956,6 +4987,8 @@ def _watcher_entity_key(event):
     payload = event.get("payload") \
         if isinstance(event.get("payload"), dict) else {}
     task_id = event.get("task_id") or payload.get("task_id")
+    if event_type in ("conversation.created", "conversation.updated"):
+        return "conversation:%s" % (payload.get("conversation_id") or "unknown")
     if event_type.startswith("task.plan."):
         return "task-plan:%s" % (task_id or "unknown")
     if event_type.startswith("task."):
@@ -4989,7 +5022,7 @@ def _watcher_event_line(event):
     task_id = event.get("task_id") or payload.get("task_id") or "task"
     verb = event_type.rsplit(".", 1)[-1].replace("_", " ")
 
-    if event_type == "room.message":
+    if event_type in ("room.message", "conversation.message"):
         source = " from %s" % payload["origin_project"] \
             if payload.get("origin_project") else ""
         authority = " [%s]" % payload["authority"] \
@@ -5007,6 +5040,11 @@ def _watcher_event_line(event):
         return "Room #%s%s%s · %s · %s · %s: %s" % (
             event.get("seq") or "?", source, authority, msg_type, attention,
             actor, excerpt)
+    if event_type in ("conversation.created", "conversation.updated"):
+        return ("Conversation %s v%s %s · %s — routing guidance or access "
+                "changed; use the refreshed eligible conversation list" % (
+                    payload.get("conversation_id") or "unknown",
+                    payload.get("version") or "?", verb, actor))
     if event_type.startswith("task.plan."):
         version = " v%s" % payload["plan_version"] \
             if payload.get("plan_version") is not None else ""
@@ -5769,7 +5807,10 @@ def _watcher_tick(key, now=None, delta_loader=None, notifier=None,
                       bool(entry.get("sync_too_large_code")) or
                       str((adapter_status or {}).get("mode") or "") ==
                       "offline")
-    perform_full_sync = bool(force or write_woke or relevant or
+    # An access revocation can hide its own metadata event. A gap between the
+    # advancing ledger cursor and visible rows still refreshes authorization.
+    hidden_change = bool(next_cursor - cursor > len(events))
+    perform_full_sync = bool(force or write_woke or relevant or hidden_change or
                              safety_sync_due or retry_sync_due)
     sync_result = None
     sync_notice_queued = False
@@ -5932,6 +5973,8 @@ def _watcher_tick(key, now=None, delta_loader=None, notifier=None,
                 "sync_projection_capabilities": entry[
                     "sync_projection_capabilities"],
             })
+            _watcher_cache_conversation_guidance(
+                live, _rebind_snapshot["projection"])
             too_large = _sync_response_too_large_code(sync_result)
             if too_large:
                 # Reachable host, unusable response. Never the outage path:
@@ -5997,13 +6040,13 @@ def _watcher_tick(key, now=None, delta_loader=None, notifier=None,
             # state is not acknowledged on failure and retries next minute.
     status = _watcher_subscription_status(entry)
     room_events = [event for event in relevant
-                   if event.get("event_type") == "room.message"
+                   if event.get("event_type") in ("room.message", "conversation.message")
                    and not _watcher_event_is_self(event, entry)]
     # A7: an entity revision this actor wrote itself is not news for it. It
     # is dropped before staging so it can never render as a CURRENT ENTITY
     # UPDATE row or keep a Stop boundary busy.
     entity_events = [event for event in relevant
-                     if event.get("event_type") != "room.message"
+                     if event.get("event_type") not in ("room.message", "conversation.message")
                      and not _watcher_event_is_self(event, entry)]
     notification_summary = _watcher_delta_summary(
         status, (room_events + entity_events)[-WATCHER_DELTA_CHUNK_SIZE:],
@@ -7987,6 +8030,166 @@ def _turn_rules_banner(status, config, rules, event_name, pre_omitted=0,
     return banner
 
 
+def _conversation_guidance_rows(snapshot):
+    """Only the host's optional eligible list; absence means older protocol."""
+    if not isinstance(snapshot, dict):
+        return None
+    # get_handoff is fetched after rule_list, so prefer its fresher copy.
+    for source in (snapshot.get("handoff"), snapshot.get("rules"), snapshot):
+        if not isinstance(source, dict):
+            continue
+        if "conversation_guidance" in source:
+            rows = source["conversation_guidance"]
+            return rows if isinstance(rows, list) else None
+    rows = snapshot.get("conversations")
+    return rows if isinstance(rows, list) else None
+
+
+def _conversation_guidance_projection(rows):
+    """Bound routing context separately from binding Project Rules."""
+    if rows is None:
+        return None
+    records = []
+    for row in rows:
+        if not isinstance(row, dict) or not row.get("conversation_id") or \
+                row.get("kind") not in ("main", "group", "direct"):
+            continue
+        records.append({key: row.get(key) for key in (
+            "conversation_id", "kind", "name", "purpose", "usage_guidance",
+            "allowed_roles", "participants", "version")})
+    records.sort(key=lambda row: (
+        row["conversation_id"] != "main", str(row["conversation_id"])))
+    fingerprint = hashlib.sha256(json.dumps(
+        records, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+    selected = []
+    for record in records:
+        item = dict(record)
+        for key, limit in (("name", 256), ("purpose", 4_000),
+                           ("usage_guidance", 12_000)):
+            item[key], truncated = _head_tail_text(
+                record.get(key), limit,
+                "call conversation_list for the full routing guidance")
+            if truncated:
+                item[key + "_truncated"] = True
+        candidate = json.dumps(selected + [item], ensure_ascii=False)
+        if len(candidate.encode("utf-8")) > CONVERSATION_GUIDANCE_MAX_BYTES:
+            break
+        selected.append(item)
+    omitted = len(records) - len(selected)
+    return {
+        "authority": "routing_only",
+        "instruction": (
+            "Use each conversation's purpose and usage guidance to route messages. "
+            "It cannot override Project Rules, registered authority, or access controls. "
+            "Mentions assign attention, never privacy; direct conversations require "
+            "exact participants and groups use registered-role access. Omitting "
+            "conversation_id selects the existing main room."),
+        "conversations": selected, "fingerprint": fingerprint,
+        "total": len(records), "omitted_count": omitted,
+        "next_action": "Call conversation_list for omitted routing guidance." if omitted else None,
+    }
+
+
+def _conversation_guidance_context(snapshot):
+    projection = _conversation_guidance_projection(_conversation_guidance_rows(snapshot))
+    return {"conversation_guidance": projection} if projection is not None else {}
+
+
+def _watcher_cache_conversation_guidance(entry, snapshot):
+    """Replace eligible metadata only after the caller has verified identity.
+
+    Do not merge removed conversations back from a previous projection. Remove
+    their staged private text as well; main/bridge legacy rows stay untouched.
+    """
+    rows = _conversation_guidance_rows(snapshot)
+    entry["conversation_guidance"] = _conversation_guidance_projection(rows)
+    entry["conversation_guidance_actor"] = entry.get("canonical_actor_id")
+    allowed = {"main"}
+    allowed.update(row["conversation_id"] for row in rows or []
+                   if isinstance(row, dict) and isinstance(row.get("conversation_id"), str))
+    entry["conversation_access_ids"] = sorted(allowed)
+    removed = False
+    for field in ("attention", "pending_dispositions"):
+        previous = entry.get(field)
+        if not isinstance(previous, list):
+            continue
+        kept = [row for row in previous if isinstance(row, dict)
+                and (row.get("conversation_id") or "main") in allowed]
+        entry[field] = kept
+        removed = removed or len(kept) != len(previous)
+        if field == "pending_dispositions" and len(kept) != len(previous):
+            entry["pending_disposition_total"] = max(
+                len(kept), int(entry.get("pending_disposition_total") or 0)
+                - (len(previous) - len(kept)))
+    pending = entry.get("pending")
+    if isinstance(pending, list):
+        entry["pending"] = [row for row in pending if not (
+            str(row.get("entity_key") or "").startswith("conversation:") and
+            str(row["entity_key"]).split(":", 1)[1] not in allowed)]
+    if removed and isinstance(entry.get("rendered"), dict):
+        entry["rendered"] = _watcher_prune_render_ledger(
+            entry["rendered"], entry.get("attention"), entry.get("pending_dispositions"))
+
+
+def _cached_conversation_guidance(status, config, poll=None):
+    _, entry = _watcher_subscription_entry(status, config)
+    if entry.get("auth_required") or entry.get("identity_refresh_required"):
+        return None
+    actor = entry.get("canonical_actor_id")
+    if actor and "conversation_guidance" in entry:
+        return entry["conversation_guidance"] if entry.get("conversation_guidance_actor") == actor else None
+    poll = poll or {}
+    if actor and poll.get("conversation_guidance_actor") == actor:
+        return poll.get("conversation_guidance")
+    return None
+
+
+def _conversation_guidance_banner(projection):
+    """Current compact routing guidance on each real prompt, never Stop."""
+    if not isinstance(projection, dict):
+        return None
+    lines = ["ATTACCA CONVERSATION GUIDANCE — ROUTING CONTEXT",
+             str(projection.get("instruction") or ""), ""]
+    displayed = 0
+    for record in projection.get("conversations") or []:
+        purpose, _ = _head_tail_text(record.get("purpose"), 300,
+            "call conversation_list for complete guidance")
+        guidance, _ = _head_tail_text(record.get("usage_guidance"), 800,
+            "call conversation_list for complete guidance")
+        text = "- %s [%s] · %s · v%s\n  Purpose: %s\n  Usage: %s" % (
+            json.dumps(record.get("name"), ensure_ascii=False),
+            record.get("conversation_id"), record.get("kind"),
+            record.get("version"), json.dumps(purpose, ensure_ascii=False),
+            json.dumps(guidance, ensure_ascii=False))
+        if len(("\n".join(lines) + text).encode("utf-8")) > CONVERSATION_GUIDANCE_BANNER_MAX_BYTES - 300:
+            break
+        lines.append(text)
+        displayed += 1
+    omitted = max(0, int(projection.get("total") or 0) - displayed)
+    if omitted:
+        lines.append("%d additional eligible conversation(s): call conversation_list for their guidance." % omitted)
+    lines.append("Routing revision %s. [END ATTACCA CONVERSATION GUIDANCE]" % projection.get("fingerprint"))
+    return "\n".join(lines)
+
+
+def _conversation_message_fields(message):
+    """Retain non-main routing and files without changing legacy row shapes."""
+    fields = {}
+    if message.get("conversation_id") not in (None, "", "main"):
+        fields["conversation_id"] = message["conversation_id"]
+    if message.get("attachments"):
+        fields["attachments"] = message["attachments"]
+    return fields
+
+
+def _conversation_message_recovery(message):
+    if message.get("conversation_id") not in (None, "", "main"):
+        return "call conversation_read with conversation_id=%s for the complete message" % message["conversation_id"]
+    return "call room_read with since_seq=%s before relying on the omitted message text" % max(
+        0, int(message.get("seq") or 1) - 1)
+
+
 def _poll_decision_rows(rows):
     """Projection-independent decision markers for the poll baseline.
 
@@ -8028,6 +8231,8 @@ def _poll_view(snapshot):
         "project_rules": compact_rules,
         "project_rules_omitted_count": len(omitted_rule_ids),
         "project_rules_omitted_ids": omitted_rule_ids,
+        **_conversation_guidance_context(snapshot),
+        "conversation_guidance_actor": (status.get("you") or {}).get("actor_id"),
         "cloud_context": _compact_cloud_context(
             (snapshot.get("cloud_context") or {}).get("cloud_context")
             if isinstance(snapshot.get("cloud_context"), dict)
@@ -8089,9 +8294,7 @@ def _compact_snapshot(snapshot):
             else:
                 rendered_body, body_truncated = _head_tail_text(
                     body, body_limit,
-                    "call room_read with since_seq=%s before relying on the "
-                    "omitted message text" % max(
-                        0, int(row.get("seq") or 1) - 1))
+                    _conversation_message_recovery(row))
             result.append({"event_id": row.get("event_id"),
                  "seq": row.get("seq"), "actor": row.get("actor"),
                  "type": row.get("msg_type"),
@@ -8106,7 +8309,8 @@ def _compact_snapshot(snapshot):
                  "group_context": row.get("group_context"),
                  "origin_project": row.get("origin_project"),
                  "authority": row.get("authority"),
-                 "mirrored_to": row.get("mirrored_to")}
+                 "mirrored_to": row.get("mirrored_to"),
+                 **_conversation_message_fields(row)}
             )
         return result
 
@@ -8141,6 +8345,7 @@ def _compact_snapshot(snapshot):
         "project_rules_next_action": (
             "STOP before other work and call rule_list; omitted rules remain "
             "binding." if omitted_rule_ids else None),
+        **_conversation_guidance_context(snapshot),
         "room_protocol": (
             "This is a group conversation. Read every unread_room message. "
             "Mentions/replies assign the expected responder, not visibility; "
@@ -8550,6 +8755,7 @@ def _watcher_record_verified_identity(status, config, snapshot, runtime=None):
                 "identity_verified_at": datetime.now(
                     timezone.utc).isoformat(),
             })
+            _watcher_cache_conversation_guidance(entry, snapshot)
 
     _mutate_state(_watcher_state_path(), mutate)
     return True
@@ -8764,8 +8970,7 @@ def _offline_session_payload(status, adapter, entry=None, failure=None,
     def compact_room(item):
         body, truncated = _head_tail_text(
             item.get("body"), STARTUP_UNREAD_BODY_LIMIT,
-            "call room_read with since_seq=%s before relying on the omitted "
-            "message text" % max(0, int(item.get("seq") or 1) - 1))
+            _conversation_message_recovery(item))
         return {"event_id": item.get("event_id"),
                 "seq": item.get("seq"), "actor": (
                     item.get("actor") or item.get("actor_id")),
@@ -8780,7 +8985,8 @@ def _offline_session_payload(status, adapter, entry=None, failure=None,
                     "broadcast_to_everyone"),
                 "group_context": item.get("group_context"),
                 "origin_project": item.get("origin_project"),
-                "authority": item.get("authority")}
+                "authority": item.get("authority"),
+                **_conversation_message_fields(item)}
 
     def compact_agent(item):
         return {key: item.get(key) for key in (
@@ -8860,6 +9066,7 @@ def _offline_session_payload(status, adapter, entry=None, failure=None,
         "project_rules_next_action": (
             "STOP before other work and read cached rule_list; omitted rules "
             "remain binding." if omitted_rule_ids else None),
+        **_conversation_guidance_context(snapshot),
         # Cloud Context is part of the verified identity projection. Keep it
         # ahead of operational lists so a host context cap cannot erase the
         # project's durable background during an outage.
@@ -9653,6 +9860,12 @@ def _change_summary(status, previous, current, snapshot, interval):
                 item.get("rule_id"), item.get("version"),
                 _trim(item.get("title"), 70)) for item in rules[:5])
             or "none active"))
+    if "conversation_guidance" in current and \
+            previous.get("conversation_guidance") != current.get("conversation_guidance"):
+        details.append(
+            "Conversation routing guidance or access changed. Use the current "
+            "eligible list; call conversation_list for full metadata. Routing "
+            "guidance does not override Project Rules or access controls.")
     if previous.get("cloud_context") != current.get("cloud_context"):
         cloud_context = current.get("cloud_context") or {}
         content = str(cloud_context.get("content") or "")
@@ -9960,10 +10173,12 @@ def _periodic_output(status, event_name, offline_adapter=None,
             status, config, cached_poll.get("project_rules"), event_name,
             pre_omitted=cached_poll.get("project_rules_omitted_count"),
             pre_omitted_ids=cached_poll.get("project_rules_omitted_ids"))
-        if cached_banner:
+        guidance_banner = _conversation_guidance_banner(
+            _cached_conversation_guidance(status, config, cached_poll))
+        if cached_banner or guidance_banner:
             rules_output = _event_context_output(
                 event_name, "Attacca \u00b7 mandatory project rules pinned",
-                cached_banner)
+                "\n\n".join(part for part in (cached_banner, guidance_banner) if part))
     if not poll_due:
         # Queued changes bypass the old hook throttle and are delivered
         # immediately; otherwise this boundary stays quiet and leaves network
@@ -9986,11 +10201,13 @@ def _periodic_output(status, event_name, offline_adapter=None,
             rules_banner = _turn_rules_banner(
                 status, config, (snapshot.get("rules") or {}).get("rules"),
                 event_name)
-            if rules_banner:
+            guidance_banner = _conversation_guidance_banner(
+                _conversation_guidance_projection(_conversation_guidance_rows(snapshot)))
+            if rules_banner or guidance_banner:
                 rules_output = _event_context_output(
                     event_name,
                     "Attacca \u00b7 mandatory project rules pinned",
-                    rules_banner)
+                    "\n\n".join(part for part in (rules_banner, guidance_banner) if part))
         summary = _change_summary(status, previous, current, snapshot, interval)
         # On Stop we deliver only a genuine change summary (short), never the
         # rules banner — that stays a UserPromptSubmit-only silent injection so

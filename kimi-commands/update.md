@@ -40,6 +40,12 @@ because it routes attention to another participant. Preserve authority labels
 on bridged messages such as master directives, suggestions, and advice;
 bridge participation and access policy remain the visibility boundary.
 Include changed mandatory Project Rules and agent/role changes.
+Retain optional `conversation_guidance` from `get_handoff` or `rule_list` for
+the main room and accessible group/direct chats. Report changed routing
+guidance separately from binding rules; it cannot override authority or
+access controls. Preserve each inbox message's `conversation_id` for replies.
+DMs are visible only to their exact participants, and groups use current
+registered-role restrictions. Older servers may omit this metadata.
 
 If $ARGUMENTS names a topic, still load the complete update but emphasize that
 topic in the summary. Do not call the inbox fully refreshed until

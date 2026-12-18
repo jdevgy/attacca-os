@@ -748,6 +748,26 @@
     .msgr-status { color: var(--muted); font-size: 12px; }
     .msgr-status:not(:empty) { margin-top: 4px; }
     .msgr-status.error { color: var(--red); }
+    .msgr-tools { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 12px 8px; }
+    .msgr-tools .help { flex-basis: 100%; margin: 0; }
+    .msgr-guidance { flex: 0 0 auto; max-height: 22vh; padding: 9px 14px; overflow: auto; border-bottom: 1px solid var(--line); color: var(--muted); background: var(--panel-2); font-size: 12px; }
+    .msgr-guidance p { margin: 3px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .msgr-guidance strong { color: var(--ink); }
+    .msgr-files, .mm-files { display: flex; flex-direction: column; gap: 5px; margin-top: 6px; }
+    .msgr-files:empty { display: none; }
+    .msgr-file { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; font-size: 12px; }
+    .msgr-file > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+    .msgr-file.error { color: var(--red); }
+    .msgr-file button, .mm-file { padding: 5px 8px; border: 1px solid var(--line); border-radius: 8px; color: var(--green); background: var(--panel-2); font: inherit; cursor: pointer; text-align: left; overflow-wrap: anywhere; }
+    .msgr-dialog { width: min(600px, calc(100vw - 24px)); max-height: calc(100dvh - 32px); padding: 0; border: 1px solid var(--line-strong); border-radius: 14px; color: var(--ink); background: var(--panel); }
+    .msgr-dialog::backdrop { background: rgba(0,0,0,.65); }
+    .msgr-dialog form { padding: 20px; }
+    .msgr-dialog h2 { margin: 0 0 15px; }
+    .msgr-dialog .field + .field, .msgr-dialog fieldset { margin-top: 12px; }
+    .msgr-dialog fieldset { padding: 12px; border: 1px solid var(--line); border-radius: 10px; }
+    .msgr-role-options { display: flex; flex-wrap: wrap; gap: 12px; }
+    .msgr-role-options label { display: flex; align-items: center; gap: 5px; }
+    .msgr-role-options input { width: auto; min-height: 0; }
     .msgr-denied { padding: 12px 14px; border-top: 1px solid var(--line); color: var(--red); font-size: 13px; }
     .linklike { padding: 0; border: 0; color: var(--green); background: none; font: inherit; text-decoration: underline; cursor: pointer; }
     @media (max-width: 780px) {
@@ -1045,8 +1065,10 @@
 
       function roomSendBody(values, projectId) {
         const text = String(values?.body ?? "").replace(/\s+$/, "");
-        if (!text.trim()) throw new Error("Write a message first.");
+        const attachments = Array.isArray(values?.attachments) ? values.attachments.filter(value => typeof value === "string" && value) : [];
+        if (!text.trim() && !attachments.length) throw new Error("Write a message first.");
         const body = { body: text, msg_type: String(values?.msg_type || "chat") };
+        if (attachments.length) body.attachments = attachments;
         const task = String(values?.task_id || "").trim();
         if (task) body.task_id = task;
         const mentions = String(values?.mentions || "").split(/[\s,]+/)
@@ -1978,6 +2000,37 @@
         } finally {
           clearTimeout(timer);
         }
+      }
+
+      async function attachmentRequest(path, { file = null } = {}) {
+        const headers = { "Accept": file ? "application/json" : "application/octet-stream",
+          "X-Attacca-Actor": state.prefs.actor, "X-Attacca-Actor-Type": state.prefs.actorType };
+        if (state.prefs.owner) headers["X-Attacca-Owner"] = state.prefs.owner;
+        setupTokenHeaders(state.setupToken, headers);
+        if (file) {
+          headers["Content-Type"] = file.type || "application/octet-stream";
+          headers["X-Attacca-Upload"] = "1";
+          if (state.auth?.csrf_token) headers["X-Attacca-CSRF"] = state.auth.csrf_token;
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 60000);
+        try {
+          const response = await fetch(path, { method: file ? "POST" : "GET", headers,
+            credentials: "same-origin", body: file || undefined, signal: controller.signal });
+          if (!response.ok) {
+            const raw = await response.text();
+            let message = `HTTP ${response.status}`;
+            try { message = JSON.parse(raw).error || message; } catch (_) { /* keep bounded status */ }
+            if (response.status === 401) await recoverExpiredAuthentication();
+            const error = new Error(message);
+            error.status = response.status;
+            throw error;
+          }
+          return file ? await response.json() : await response.blob();
+        } catch (error) {
+          if (controller.signal.aborted) throw new Error("File transfer timed out. Try again.");
+          throw error;
+        } finally { clearTimeout(timer); }
       }
 
       // TESTABLE_CREDENTIAL_ACCESS_HELPERS:BEGIN
@@ -3485,22 +3538,39 @@
         if (event.ctrlKey || event.metaKey) return true;
         return !event.shiftKey && !coarsePointer;
       }
+
+      function msgrLocalConversationId(id) {
+        if (id === "local") return "main";
+        return typeof id === "string" && id.startsWith("chat:") ? id.slice(5) : null;
+      }
+
+      function msgrConversationKey(record) {
+        return record.conversation_id === "main" ? "local" : `chat:${record.conversation_id}`;
+      }
+
+      function msgrFileSize(bytes) {
+        const value = Math.max(0, Number(bytes) || 0);
+        return value >= 1048576 ? `${(value / 1048576).toFixed(1)} MiB`
+          : value >= 1024 ? `${Math.ceil(value / 1024)} KiB` : `${value} B`;
+      }
       // TESTABLE_MESSENGER_HELPERS:END
 
       const MSGR_SEEN_KEY = "attacca.messenger.seen.v1";
 
       function msgrState() {
-        if (!state.msgr || state.msgr.project !== state.projectId) {
+        const identity = `${state.prefs.actorType}:${state.prefs.actor}`;
+        if (!state.msgr || state.msgr.project !== state.projectId || state.msgr.identity !== identity) {
           let seen = {};
           try { seen = JSON.parse(localStorage.getItem(MSGR_SEEN_KEY) || "{}")?.[state.projectId] || {}; }
           catch (_) { seen = {}; }
           state.msgr = {
-            project: state.projectId, open: null, convs: {}, previews: {}, seen,
+            project: state.projectId, identity, open: null, convs: {}, previews: {}, seen,
             filter: "", drafts: {}, replies: {}, search: null, searchOpen: false,
             unread: null, pendingTotal: 0, pendingOpen: false, pendingLoaded: false,
             optionsOpen: false, compose: { msg_type: "chat", task_id: "", mentions: "" },
             sending: false, pushed: false, previewAt: 0, inboxAt: 0, ticks: 0,
-            renderedPane: null
+            renderedPane: null, directory: null, directorySupported: null,
+            directoryAt: 0, directoryLoading: false, directoryRequest: 0, directoryError: "", files: {}
           };
         }
         return state.msgr;
@@ -3525,8 +3595,19 @@
       }
 
       function msgrConversations() {
+        const msgr = msgrState();
         const bridges = state.data.bridgeOptions?.bridges || state.data.bridges?.bridges || [];
-        const list = [{ id: "local", name: msgrName(state.projectId), sub: "Workspace room", relation: "local", denied: false }];
+        const list = (msgr.directory || []).map(record => {
+          const other = (record.participants || []).find(actor => actor !== state.prefs.actor);
+          const name = record.kind === "direct" && record.name === "Direct message" && other
+            ? msgrParticipantName(other) : record.name;
+          return { id: msgrConversationKey(record), localId: record.conversation_id,
+            name, sub: record.kind === "direct" ? "Direct message · participants only"
+              : record.kind === "group" ? "Group chat" : "Workspace room",
+            relation: record.kind, denied: false, record };
+        });
+        if (!list.some(item => item.id === "local")) list.unshift({ id: "local", localId: "main",
+          name: msgrName(state.projectId), sub: "Workspace room", relation: "local", denied: false });
         for (const bridge of bridges) {
           if (!bridge?.with || list.some(item => item.id === bridge.with)) continue;
           list.push({ id: bridge.with, name: msgrName(bridge.with),
@@ -3537,8 +3618,11 @@
       }
 
       function msgrConversation(id) {
+        const localId = msgrLocalConversationId(id);
         return msgrConversations().find(item => item.id === id) ||
-          { id, name: msgrName(id), sub: "inter-project", relation: "connected", denied: false, unknown: true };
+          (localId !== null
+            ? { id, localId, name: "Conversation unavailable", sub: "Not available to this identity", denied: true, unknown: true }
+            : { id, name: msgrName(id), sub: "inter-project", relation: "connected", denied: false, unknown: true });
       }
 
       function msgrConv(id) {
@@ -3552,11 +3636,201 @@
       }
 
       function msgrHistoryPath(conversation, { limit = MSGR_PAGE, offset = 0, detail = "full", q = "", known = null } = {}) {
-        const params = new URLSearchParams({ conversation, limit: String(limit),
+        const localId = msgrLocalConversationId(conversation);
+        const params = new URLSearchParams({ conversation: localId !== null ? "local" : conversation, limit: String(limit),
           offset: String(Math.max(0, Number(offset) || 0)), sort: "newest", detail });
+        if (localId !== null && localId !== "main") params.set("conversation_id", localId);
         if (q) params.set("q", q);
         if (known != null) params.set("known_latest_seq", String(known));
         return pathFor(`/room/history?${params}`);
+      }
+
+      function msgrToolsHtml() {
+        const msgr = msgrState();
+        return `<button class="button small" type="button" data-action="msgr-create-group" ${msgr.directorySupported ? "" : "disabled"}>＋ Group</button><button class="button small" type="button" data-action="msgr-create-direct" ${msgr.directorySupported ? "" : "disabled"}>＋ Direct message</button>${msgr.directorySupported === false ? `<p class="help">More chat types are available after a server update.</p>` : msgr.directoryError ? `<p class="help">${h(msgr.directoryError)}</p>` : ""}`;
+      }
+
+      async function msgrRefreshConversations({ force = false } = {}) {
+        const msgr = msgrState();
+        if (msgr.directoryLoading && !force) return;
+        const request = ++msgr.directoryRequest;
+        msgr.directoryLoading = true;
+        msgr.directoryAt = Date.now();
+        const previous = JSON.stringify(msgrConversation(msgr.open));
+        try {
+          const result = await api(pathFor("/conversations"));
+          if (state.msgr !== msgr || request !== msgr.directoryRequest) return;
+          if (!Array.isArray(result.conversations)) throw new Error("Conversation list is unavailable.");
+          const allowed = new Set(result.conversations.map(msgrConversationKey));
+          for (const cache of [msgr.convs, msgr.previews, msgr.drafts, msgr.replies, msgr.files]) {
+            for (const key of Object.keys(cache)) if (key.startsWith("chat:") && !allowed.has(key)) delete cache[key];
+          }
+          msgr.directory = result.conversations;
+          msgr.directorySupported = true;
+          msgr.directoryError = "";
+        } catch (error) {
+          if (state.msgr !== msgr || request !== msgr.directoryRequest) return;
+          if ([404, 405].includes(error.status)) {
+            msgr.directorySupported = false;
+            msgr.directory = null;
+            for (const cache of [msgr.convs, msgr.previews, msgr.drafts, msgr.replies, msgr.files]) {
+              for (const key of Object.keys(cache)) if (key.startsWith("chat:")) delete cache[key];
+            }
+          }
+          else msgr.directoryError = error.message || String(error);
+        } finally { if (request === msgr.directoryRequest) msgr.directoryLoading = false; }
+        if (state.msgr === msgr && request === msgr.directoryRequest && state.view === "room") {
+          msgrRenderList();
+          if (previous !== JSON.stringify(msgrConversation(msgr.open))) msgrRenderPane();
+        }
+      }
+
+      function msgrParticipantName(actor) {
+        return actor === state.prefs.actor ? "you"
+          : String(actor).startsWith("web.") ? `@${String(actor).slice(4)}` : actorDisplay(actor);
+      }
+
+      function msgrGuidanceHtml(item) {
+        if (item.localId == null || item.denied) return "";
+        const record = item.record || {};
+        const roles = (record.allowed_roles || []).map(role => role === "human" ? "people" : `${role}s`).join(", ");
+        return `<div class="msgr-guidance"><p><strong>Purpose:</strong> ${h(record.purpose || "Shared workspace coordination.")}</p><p><strong>Use this chat for:</strong> ${h(record.usage_guidance || "Project updates, questions, and coordination.")}</p><p>${record.kind === "direct" ? `Visible to ${(record.participants || []).map(actor => h(msgrParticipantName(actor))).join(" and ")}.` : roles ? `Who can read and send: ${h(roles)}.` : "Visible to this workspace's participants."}</p></div>`;
+      }
+
+      function msgrCanEdit(item) {
+        return Boolean(item.record && (state.prefs.actorType === "human" ||
+          panelAgentRecord()?.role === "director" || item.record.created_by === state.prefs.actor));
+      }
+
+      function msgrRecipients() {
+        const values = (state.data.agentOptions?.agents || []).filter(agent => !agent.disabled)
+          .map(agent => ({ id: agent.agent_id, label: agentChoiceLabel(agent) }));
+        for (const member of state.workspaceMembers?.members || []) {
+          if (!member.disabled) values.push({ id: `web.${member.username}`, label: `@${member.username}` });
+        }
+        if (localConsoleAccess()) {
+          for (const message of msgrState().convs.local?.messages || []) {
+            const actor = message.ledger_actor || message.identity?.ledger_actor_id ||
+              message.attribution?.ledger_actor_id;
+            if (message.actor_type === "human" && typeof actor === "string" &&
+                actor && !message.origin_project &&
+                (!message.project_id || message.project_id === state.projectId)) {
+              values.push({ id: actor, label: msgrParticipantName(actor) });
+            }
+          }
+        }
+        return [...new Map(values.filter(item => item.id !== state.prefs.actor).map(item => [item.id, item])).values()];
+      }
+
+      function msgrOpenEditor(kind = null) {
+        const msgr = msgrState();
+        const record = kind ? null : msgrConversation(msgr.open).record;
+        if (!msgr.directorySupported || (!kind && !record)) return;
+        const type = kind || record.kind;
+        const direct = type === "direct";
+        const roles = record?.allowed_roles || ["director", "advisor", "worker", "human"];
+        $("#msgr-editor")?.remove();
+        const dialog = document.createElement("dialog");
+        dialog.id = "msgr-editor";
+        dialog.className = "msgr-dialog";
+        dialog.setAttribute("aria-labelledby", "msgr-editor-title");
+        dialog.innerHTML = `<form data-form="msgr-conversation" data-project="${h(state.projectId)}" data-kind="${h(type)}" data-conversation="${h(record?.conversation_id || "")}" data-version="${h(record?.version ?? 0)}">
+          <h2 id="msgr-editor-title">${record ? "Conversation details" : direct ? "New direct message" : "New group chat"}</h2>
+          ${direct && !record ? `<div class="field"><label for="msgr-recipient">Person or AI</label><input id="msgr-recipient" name="recipient" list="msgr-recipients" required autocomplete="off" placeholder="Choose an AI or enter @account"><datalist id="msgr-recipients">${msgrRecipients().map(item => `<option value="${h(item.label)}"></option>`).join("")}</datalist><span class="help">Choose an AI or enter @account for a person in this workspace. Only the two participants can read this chat.</span></div>` : ""}
+          <div class="field"><label for="msgr-chat-name">Name${direct ? " (optional)" : ""}</label><input id="msgr-chat-name" name="name" maxlength="120" ${direct ? "" : "required"} value="${h(record?.name || "")}" placeholder="${direct ? "Direct message" : "e.g. Release planning"}"></div>
+          <div class="field"><label for="msgr-chat-purpose">Purpose</label><textarea id="msgr-chat-purpose" name="purpose" rows="2" maxlength="4000" placeholder="What this conversation is for">${h(record?.purpose || "")}</textarea></div>
+          <div class="field"><label for="msgr-chat-guidance">Usage guidance</label><textarea id="msgr-chat-guidance" name="usage_guidance" rows="4" maxlength="12000" placeholder="What to post here and how to use this conversation">${h(record?.usage_guidance || "")}</textarea><span class="help">Shown above the messages and available to AI clients.</span></div>
+          ${type === "group" ? `<fieldset><legend>Who can read and send</legend><div class="msgr-role-options">${[["director", "Directors"], ["advisor", "Advisors"], ["worker", "Workers"], ["human", "People"]].map(([role, label]) => `<label><input type="checkbox" name="allowed_roles" value="${role}" ${roles.includes(role) ? "checked" : ""}>${label}</label>`).join("")}</div></fieldset>` : `<p class="help">${direct ? "Direct-message participants cannot be changed." : "The main room remains available to every workspace role."}</p>`}
+          <p class="msgr-status error" id="msgr-editor-error" role="alert"></p>
+          <div class="form-actions"><button class="button" type="button" data-action="msgr-close-editor">Cancel</button><button class="button primary" type="submit">${record ? "Save details" : direct ? "Open direct message" : "Create group"}</button></div>
+        </form>`;
+        document.body.append(dialog);
+        dialog.addEventListener("close", () => dialog.remove(), { once: true });
+        dialog.showModal();
+      }
+
+      async function msgrSaveConversation(form, values, formData) {
+        if (form.dataset.project !== state.projectId) throw new Error("The workspace changed. Reopen the conversation form.");
+        const kind = form.dataset.kind;
+        const id = form.dataset.conversation;
+        const body = { name: values.name.trim() || (kind === "direct" ? "Direct message" : ""),
+          purpose: values.purpose || "", usage_guidance: values.usage_guidance || "" };
+        if (kind === "group") {
+          body.allowed_roles = formData.getAll("allowed_roles");
+          if (!body.allowed_roles.length) throw new Error("Choose at least one role for this group.");
+        }
+        if (id) body.expected_version = Number(form.dataset.version);
+        else {
+          body.kind = kind;
+          if (kind === "direct") {
+            const selected = String(values.recipient || "").trim();
+            const match = msgrRecipients().filter(item => [item.id, item.label, actorDisplay(item.id)].includes(selected));
+            if (match.length > 1) throw new Error("Choose the full name from the recipient list.");
+            const recipient = match[0]?.id || (/^@[a-z0-9][a-z0-9._-]*$/i.test(selected) ? `web.${selected.slice(1).toLowerCase()}` : selected);
+            if (!recipient || recipient === state.prefs.actor) throw new Error("Choose another participant.");
+            body.participants = [state.prefs.actor, recipient];
+          }
+        }
+        const result = await api(pathFor(`/conversations${id ? `/${encodeURIComponent(id)}` : ""}`), { method: id ? "PUT" : "POST", body });
+        await msgrRefreshConversations({ force: true });
+        $("#msgr-editor")?.close();
+        const record = result.conversation;
+        if (record && msgrState().directory?.some(item => item.conversation_id === record.conversation_id)) msgrNavigate(msgrConversationKey(record));
+        else toast("Conversation saved. Its role policy controls who can open it.");
+      }
+
+      function msgrFilesHtml(id) {
+        return (msgrState().files[id] || []).map(file => `<div class="msgr-file ${file.status === "error" ? "error" : ""}"><span>${h(file.filename)} · ${h(msgrFileSize(file.size_bytes))}${file.status === "uploading" ? " · Uploading…" : file.status === "error" ? ` · ${h(file.error)}` : " · Ready"}</span><button type="button" data-action="msgr-remove-file" data-file="${h(file.key)}" aria-label="Remove ${h(file.filename)}">✕</button></div>`).join("");
+      }
+
+      function msgrRenderFiles() {
+        const msgr = msgrState();
+        msgrSetHtml($("#msgr-files"), msgrFilesHtml(msgr.open));
+        const send = $(".msgr-send");
+        if (send) send.disabled = msgr.sending || (msgr.files[msgr.open] || []).some(file => file.status === "uploading");
+      }
+
+      async function msgrUploadFiles(input) {
+        const msgr = msgrState();
+        const id = msgr.open;
+        const item = msgrConversation(id);
+        const files = Array.from(input.files || []);
+        input.value = "";
+        if (item.localId == null || item.denied) throw new Error("Files can only be attached to an accessible local conversation.");
+        const policy = state.serverSettings?.attachments;
+        if (!policy) throw new Error("File uploads are unavailable on this server.");
+        for (const file of files) {
+          if (state.msgr !== msgr || state.projectId !== msgr.project) return;
+          const pending = msgr.files[id] ||= [];
+          if (pending.length >= 10) { msgrSetStatus("A message can contain up to 10 files.", true); break; }
+          const entry = { key: `${Date.now()}-${Math.random()}`, filename: file.name, size_bytes: file.size, status: "uploading" };
+          pending.push(entry);
+          if (msgr.open === id) msgrRenderFiles();
+          try {
+            if (file.size > Number(policy.max_bytes)) throw new Error(`Maximum size is ${msgrFileSize(policy.max_bytes)}.`);
+            const extension = file.name.includes(".") ? file.name.split(".").at(-1).toLowerCase() : "";
+            if (!policy.allowed_extensions.includes(extension)) throw new Error("This file type is not allowed by the server's file settings.");
+            const params = new URLSearchParams({ conversation_id: item.localId, filename: file.name });
+            const result = await attachmentRequest(pathFor(`/attachments?${params}`), { file });
+            if (!result.attachment?.attachment_id) throw new Error("The server did not confirm the uploaded file.");
+            Object.assign(entry, result.attachment, { status: "ready" });
+          } catch (error) { entry.status = "error"; entry.error = error.message || String(error); }
+          if (state.msgr === msgr && msgr.open === id) msgrRenderFiles();
+        }
+      }
+
+      async function msgrDownloadAttachment(button) {
+        const params = new URLSearchParams({ conversation_id: button.dataset.conversation || "main" });
+        const blob = await attachmentRequest(pathFor(`/attachments/${encodeURIComponent(button.dataset.attachment)}?${params}`));
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = button.dataset.filename || "attachment";
+        link.hidden = true;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
 
       function msgrIsMine(message) {
@@ -3588,9 +3862,11 @@
           ? `<div class="mm-reply">↩ ${target ? `<strong>${h(roomSender(target).name)}</strong> ${h(String(target.body || "").slice(0, 120))}` : "reply"}</div>` : "";
         const body = query ? highlightRoomText(message.body, query)
           : decorateRoomMentions(escapeRoomHtml(message.body));
+        const files = (Array.isArray(message.attachments) ? message.attachments : []).filter(file => file?.attachment_id);
+        const fileHtml = files.length ? `<div class="mm-files">${files.map(file => `<button type="button" class="mm-file" data-action="msgr-download-file" data-attachment="${h(file.attachment_id)}" data-conversation="${h(message.conversation_id || msgrLocalConversationId(msgrState().open) || "main")}" data-filename="${h(file.filename)}">↓ ${h(file.filename)} · ${h(msgrFileSize(file.size_bytes))}</button>`).join("")}</div>` : "";
         const tag = sender.human ? "Human" : sender.type === "system" ? "System" : "AI";
         const classes = ["mm", kind, mine ? "mine" : "", continued ? "cont" : "", attention ? "attention" : ""].filter(Boolean).join(" ");
-        return `<article class="${classes}" data-seq="${h(seq)}" style="--hue:${roomActorHue(message.actor)}">${dayChanged ? `<div class="mm-day"><span>${h(roomDayLabel(message.at))}</span></div>` : ""}<div class="mm-row">${continued || mine ? `<span class="mm-gap"></span>` : `<div class="mm-avatar" aria-hidden="true">${h(roomInitial(sender.name))}</div>`}<div class="mm-main">${continued ? "" : `<div class="mm-meta"><span class="mm-name" title="${h(sender.full)}">${mine ? "You" : h(sender.name)}</span>${mine ? "" : `<span class="mm-tag">${tag}</span>`}<time class="msg-time" datetime="${h(message.at)}" title="${h(fmtTime(message.at))}">${h(roomTimeLabel(message.at))}</time></div>`}<div class="mm-bubble">${replyRef}${body}</div>${chips.length ? `<div class="mm-chips">${chips.join("")}</div>` : ""}<div class="mm-actions"><button type="button" data-action="msgr-reply" data-seq="${h(seq)}">Reply</button><button type="button" data-action="msgr-copy" data-seq="${h(seq)}">Copy</button><span class="faint">#${h(seq)}</span></div></div></div></article>`;
+        return `<article class="${classes}" data-seq="${h(seq)}" style="--hue:${roomActorHue(message.actor)}">${dayChanged ? `<div class="mm-day"><span>${h(roomDayLabel(message.at))}</span></div>` : ""}<div class="mm-row">${continued || mine ? `<span class="mm-gap"></span>` : `<div class="mm-avatar" aria-hidden="true">${h(roomInitial(sender.name))}</div>`}<div class="mm-main">${continued ? "" : `<div class="mm-meta"><span class="mm-name" title="${h(sender.full)}">${mine ? "You" : h(sender.name)}</span>${mine ? "" : `<span class="mm-tag">${tag}</span>`}<time class="msg-time" datetime="${h(message.at)}" title="${h(fmtTime(message.at))}">${h(roomTimeLabel(message.at))}</time></div>`}${body || replyRef ? `<div class="mm-bubble">${replyRef}${body}</div>` : ""}${fileHtml}${chips.length ? `<div class="mm-chips">${chips.join("")}</div>` : ""}<div class="mm-actions"><button type="button" data-action="msgr-reply" data-seq="${h(seq)}">Reply</button><button type="button" data-action="msgr-copy" data-seq="${h(seq)}">Copy</button><span class="faint">#${h(seq)}</span></div></div></div></article>`;
       }
 
       function msgrMessagesHtml(messages, { query = "", before = null } = {}) {
@@ -3644,8 +3920,10 @@
         const reply = msgr.replies[msgr.open];
         const replyTarget = reply ? conv.messages.find(message => message.event_id === reply) : null;
         const types = ["chat", "directive", "claim", "handoff", "challenge", "decision", "approval", "status", "system"];
+        const filePolicy = item.localId != null && state.serverSettings?.attachments?.allowed_extensions?.length
+          ? state.serverSettings.attachments : null;
         const composer = item.denied
-          ? `<div class="msgr-denied">${h(attributionText(state.prefs.actor, state.prefs.actorType, state.prefs.owner))} cannot read or send here: ${h(msgrName(state.projectId))}'s participation policy denies it. Change it in <button class="linklike" type="button" data-view="network">AI Network</button>.</div>`
+          ? `<div class="msgr-denied">${item.localId != null ? "This conversation is unavailable to your current identity." : `${h(attributionText(state.prefs.actor, state.prefs.actorType, state.prefs.owner))} cannot read or send here: ${h(msgrName(state.projectId))}'s participation policy denies it. Change it in <button class="linklike" type="button" data-view="network">AI Network</button>.`}</div>`
           : `<form class="msgr-composer" data-form="msgr-send" autocomplete="off" novalidate>
               <div class="msgr-replying" ${reply ? "" : "hidden"}><span>Replying to ${replyTarget ? `<strong>${h(roomSender(replyTarget).name)}</strong> · ${h(String(replyTarget.body || "").slice(0, 80))}` : "a message"}</span><button type="button" data-action="msgr-clear-reply" aria-label="Cancel reply">✕</button></div>
               <div class="msgr-options" ${msgr.optionsOpen ? "" : "hidden"}>
@@ -3653,7 +3931,8 @@
                 <label>Task<input name="task_id" placeholder="T-13" value="${h(msgr.compose.task_id)}"></label>
                 <label>Mention<input name="mentions" placeholder="@Gibbs" value="${h(msgr.compose.mentions)}" autocapitalize="none" spellcheck="false"></label>
               </div>
-              <div class="msgr-compose-row"><button type="button" class="msgr-plus" data-action="msgr-options" aria-expanded="${msgr.optionsOpen ? "true" : "false"}" title="Type, task, mention">+</button><textarea id="msgr-body" name="body" rows="1" placeholder="Message ${h(item.name)}…" enterkeyhint="${matchMedia("(pointer: coarse)").matches ? "enter" : "send"}">${h(msgr.drafts[msgr.open] || "")}</textarea><button class="msgr-send" type="submit" aria-label="Send">➤</button></div>
+              <div class="msgr-compose-row"><button type="button" class="msgr-plus" data-action="msgr-options" aria-expanded="${msgr.optionsOpen ? "true" : "false"}" title="Type, task, mention">+</button>${filePolicy ? `<button type="button" class="msgr-plus" data-action="msgr-attach" aria-label="Attach a file" title="Attach a file · up to ${h(msgrFileSize(filePolicy.max_bytes))}">⌁</button><input id="msgr-file-picker" type="file" multiple hidden accept="${h(filePolicy.allowed_extensions.map(extension => `.${extension}`).join(","))}">` : ""}<textarea id="msgr-body" name="body" rows="1" placeholder="Message ${h(item.name)}…" enterkeyhint="${matchMedia("(pointer: coarse)").matches ? "enter" : "send"}">${h(msgr.drafts[msgr.open] || "")}</textarea><button class="msgr-send" type="submit" aria-label="Send">➤</button></div>
+              <div class="msgr-files" id="msgr-files">${msgrFilesHtml(msgr.open)}</div>
               <div class="msgr-status" id="msgr-status" role="status"></div>
             </form>`;
         const searching = msgr.searchOpen;
@@ -3661,8 +3940,10 @@
             <button type="button" class="msgr-back" data-action="msgr-back" aria-label="Back to conversations">‹</button>
             <span class="msgr-row-avatar ${item.id === "local" ? "local" : ""}" style="--hue:${roomActorHue(item.id)}" aria-hidden="true">${item.id === "local" ? "#" : h(roomInitial(item.name))}</span>
             <div class="msgr-title"><strong>${h(item.name)}</strong><span id="msgr-subtitle">${h(item.sub)}${conv.total ? ` · ${h(Number(conv.total).toLocaleString())} messages` : ""}</span></div>
+            ${msgrCanEdit(item) ? `<button type="button" class="msgr-icon" data-action="msgr-edit" aria-label="Edit conversation details" title="Purpose, guidance and access">⚙</button>` : ""}
             <button type="button" class="msgr-icon ${searching ? "on" : ""}" data-action="msgr-search-toggle" aria-label="Search this conversation" title="Search (/)">⌕</button>
           </header>
+          ${msgrGuidanceHtml(item)}
           <div class="msgr-searchbar" ${searching ? "" : "hidden"}><input id="msgr-search" type="search" placeholder="Search ${h(item.name)}…" value="${h(msgr.search?.q || "")}" autocomplete="off"><span id="msgr-search-status" class="faint small"></span></div>
           <div class="msgr-feed" id="msgr-feed" role="log" aria-label="${h(item.name)} messages" tabindex="0">
             <div class="msgr-older" id="msgr-older"></div>
@@ -3678,6 +3959,7 @@
         return `<h1 class="sr-only">Messages</h1><section class="msgr ${msgr.open ? "is-open" : ""}" id="msgr" data-project="${h(state.projectId)}">
           <aside class="msgr-list" aria-label="Conversations">
             <div class="msgr-list-head"><strong>Messages</strong><span id="msgr-unread">${head.unreadHtml}</span></div>
+            <div class="msgr-tools" id="msgr-tools">${msgrToolsHtml()}</div>
             <div class="msgr-filter"><input id="msgr-filter" type="search" placeholder="Search conversations" value="${h(msgr.filter)}" autocomplete="off"></div>
             <div id="msgr-pending">${head.pendingHtml}</div>
             <nav class="msgr-rows" id="msgr-rows">${msgrRowsHtml()}</nav>
@@ -3693,6 +3975,7 @@
       function msgrRenderList() {
         const head = msgrListHeadHtml();
         msgrSetHtml($("#msgr-unread"), head.unreadHtml);
+        msgrSetHtml($("#msgr-tools"), msgrToolsHtml());
         const pending = $("#msgr-pending");
         if (pending && !pending.contains(document.activeElement)) msgrSetHtml(pending, head.pendingHtml);
         msgrSetHtml($("#msgr-rows"), msgrRowsHtml());
@@ -3772,6 +4055,7 @@
         msgrRenderFeed();
         msgrPinToBottom();
         msgrUpdatePill();
+        msgrRenderFiles();
         autoGrowComposer($("#msgr-body"));
         const conv = msgrConv(msgr.open);
         if (!conv.loaded && !conv.loading) msgrLoadNewest(msgr.open);
@@ -3820,7 +4104,9 @@
           state.renderedHtml = null;
           msgr.renderedPane = undefined;
           msgrRenderPane();
-          msgrRefreshPreviews();
+          msgrRefreshConversations().then(() => {
+            if (state.msgr === msgr) msgrRefreshPreviews();
+          });
           msgrRefreshInbox();
           return true;
         }
@@ -3965,8 +4251,13 @@
             msgrUpdatePill();
           }
           msgrRenderList();
-        } catch (_) {
-          /* transient: the next tick retries */
+        } catch (error) {
+          if ([403, 404].includes(error.status) && id.startsWith("chat:")) {
+            for (const cache of [msgr.convs, msgr.previews, msgr.drafts, msgr.replies, msgr.files]) delete cache[id];
+            await msgrRefreshConversations();
+            if (state.msgr === msgr && msgr.open === id) msgrRenderPane();
+          }
+          /* Other transient errors retry on the next tick. */
         } finally {
           msgr.polling = false;
         }
@@ -4013,6 +4304,7 @@
         const msgr = msgrState();
         msgrPoll();
         const now = Date.now();
+        if (now - msgr.directoryAt > 20000) msgrRefreshConversations();
         if (now - msgr.previewAt > 20000) msgrRefreshPreviews();
         if (now - msgr.inboxAt > 30000) msgrRefreshInbox();
       }
@@ -4030,8 +4322,18 @@
         if (!id || msgr.sending) return;
         let body;
         try {
+          const item = msgrConversation(id);
+          if (item.denied) throw new Error("This conversation is unavailable to your current identity.");
+          const files = msgr.files[id] || [];
+          if (files.some(file => file.status !== "ready")) throw new Error("Wait for uploads to finish, or remove files that could not be uploaded.");
+          if (item.localId == null && files.length) throw new Error("Files cannot be sent to a bridged conversation.");
           body = roomSendBody({ ...values, reply_to: msgr.replies[id] || "",
-            target_project: id === "local" ? "" : id }, state.projectId);
+            attachments: files.map(file => file.attachment_id),
+            target_project: item.localId != null ? "" : id }, state.projectId);
+          if (item.localId != null) {
+            delete body.target_project;
+            if (item.localId !== "main") body.conversation_id = item.localId;
+          }
         } catch (error) { msgrSetStatus(error.message, true); return; }
         msgr.sending = true;
         msgrSetStatus("Sending…");
@@ -4039,9 +4341,11 @@
         if (area) area.readOnly = true;
         try {
           const result = await api(pathFor("/room"), { method: "POST", body });
+          if (state.msgr !== msgr) return;
           for (const warning of result?.warnings || []) toast(warning, "warning");
           msgr.drafts[id] = "";
           delete msgr.replies[id];
+          delete msgr.files[id];
           msgr.compose = { msg_type: "chat", task_id: "", mentions: "" };
           if (area) { area.value = ""; autoGrowComposer(area); }
           const replying = $(".msgr-replying", form);
@@ -4050,16 +4354,18 @@
           const type = form.querySelector('.msgr-options select[name="msg_type"]');
           if (type) type.value = "chat";
           msgrSetStatus("");
+          msgrRenderFiles();
           if (msgr.searchOpen) { msgr.searchOpen = false; msgr.search = null; msgrRenderPane(); }
           msgrConv(id).atBottom = true;
           await msgrPoll({ force: true });
           const feed = $("#msgr-feed");
           if (feed) feed.scrollTop = feed.scrollHeight;
         } catch (error) {
-          msgrSetStatus(`Not sent: ${error.message || error}`, true);
+          if (state.msgr === msgr && msgr.open === id) msgrSetStatus(`Not sent: ${error.message || error}`, true);
         } finally {
           msgr.sending = false;
-          if (area) { area.readOnly = false; area.focus({ preventScroll: true }); }
+          if (state.msgr === msgr && msgr.open === id) msgrRenderFiles();
+          if (area?.isConnected) { area.readOnly = false; area.focus({ preventScroll: true }); }
         }
       }
 
@@ -4089,6 +4395,16 @@
 
       async function msgrHandleAction(action, button) {
         const msgr = msgrState();
+        if (action === "msgr-create-group" || action === "msgr-create-direct") { msgrOpenEditor(action === "msgr-create-direct" ? "direct" : "group"); return true; }
+        if (action === "msgr-edit") { msgrOpenEditor(); return true; }
+        if (action === "msgr-close-editor") { $("#msgr-editor")?.close(); return true; }
+        if (action === "msgr-attach") { $("#msgr-file-picker")?.click(); return true; }
+        if (action === "msgr-remove-file") {
+          msgr.files[msgr.open] = (msgr.files[msgr.open] || []).filter(file => file.key !== button.dataset.file);
+          msgrRenderFiles();
+          return true;
+        }
+        if (action === "msgr-download-file") { await msgrDownloadAttachment(button); return true; }
         if (action === "msgr-open") { msgrNavigate(button.dataset.conversation); return true; }
         if (action === "msgr-back") { msgrNavigate(null); return true; }
         if (action === "msgr-older") { await msgrLoadOlder(); return true; }
@@ -4975,6 +5291,13 @@
         return `<section class="card" style="grid-column:1/-1"><div class="card-head"><div><h2>Authorize client installation</h2><span class="faint small">explicit human approval required</span></div>${statusBadge(status)}</div><div class="card-body"><div class="notice"><span>i</span><div><strong>Review before authorizing.</strong><br>This grants the client installation access as your human account. It does not select or bind an AI identity.</div></div><div class="list section-gap"><div class="list-row"><span class="muted">Client label</span><strong>${h(request.label || "Attacca client")}</strong></div><div class="list-row"><span class="muted">Client installation</span><code>${h(request.client_instance || "not recorded")}</code></div><div class="list-row"><span class="muted">Device</span><code>${h(request.device_id || "not recorded")}</code></div><div class="list-row"><span class="muted">Workspace scope</span>${scope}</div><div class="list-row"><span class="muted">Expires</span><span>${h(fmtTime(request.expires_at))}</span></div></div>${actions}</div></section>`;
       }
 
+      function renderAttachmentSettings() {
+        const policy = state.serverSettings?.attachments;
+        if (!policy) return "";
+        const editable = localConsoleAccess() || Boolean(state.auth?.user?.is_owner);
+        return `<section class="card"><div class="card-head"><h2>Chat files</h2><span class="badge">${h(msgrFileSize(policy.max_bytes))} per file</span></div><div class="card-body"><form data-form="save-attachment-settings"><fieldset style="border:0;padding:0;margin:0" ${editable ? "" : "disabled"}><div class="field"><label for="attachment-max-size">Maximum file size (MiB)</label><input id="attachment-max-size" name="max_mib" type="number" min="0.000001" step="any" max="${h(Number(policy.hard_max_bytes) / 1048576)}" value="${h(Number(policy.max_bytes) / 1048576)}" required><span class="help">Up to ${h(msgrFileSize(policy.hard_max_bytes))} per file. The default is 10 MiB.</span></div><div class="field section-gap"><span class="label">Allowed file types</span><div class="msgr-role-options">${(policy.supported_extensions || []).map(extension => `<label><input type="checkbox" name="allowed_extensions" value="${h(extension)}" ${policy.allowed_extensions.includes(extension) ? "checked" : ""}>.${h(extension)}</label>`).join("")}</div><span class="help">Clear all types to turn off new uploads. Files are available within their conversation.</span></div><div class="form-actions"><button class="button primary" type="submit">Save file settings</button></div></fieldset>${editable ? "" : `<p class="help">Only the server owner can change file settings.</p>`}</form></div></section>`;
+      }
+
       function renderAuthenticatedSettings() {
         const settings = state.serverSettings || {};
         const account = state.auth?.user || {};
@@ -5006,6 +5329,7 @@
             `}
             <section class="card"><div class="card-head"><h2>Browser refresh</h2></div><div class="card-body"><form data-form="save-panel-behavior"><div class="form-grid"><div class="field"><label for="settings-refresh">Refresh interval</label><input id="settings-refresh" name="refreshSeconds" type="number" min="5" max="300" value="${h(state.prefs.refreshSeconds)}"></div><div class="field"><label for="settings-auto">Live refresh</label><select id="settings-auto" name="autoRefresh"><option value="true" ${state.prefs.autoRefresh ? "selected" : ""}>On</option><option value="false" ${!state.prefs.autoRefresh ? "selected" : ""}>Off</option></select></div></div><div class="form-actions"><button class="button primary" type="submit">Save browser settings</button></div></form></div></section>
             <section class="card"><div class="card-head"><h2>Server runtime</h2>${statusBadge(state.health?.ok ? "ok" : "error")}</div><div class="card-body"><form data-form="save-runtime"><div class="form-grid"><div class="field wide"><label for="runtime-default">Default workspace</label><select id="runtime-default" name="default_project"><option value="">No server default</option>${state.projects.map(project => `<option value="${h(project.project_id)}" ${settings.default_project === project.project_id ? "selected" : ""}>${h(project.name)} · ${h(project.project_id)}</option>`).join("")}</select></div><div class="field"><label for="runtime-update-interval">AI update checks</label><select id="runtime-update-interval" name="update_interval_seconds">${[[0,"Off"],[60,"Every minute (default)"],[300,"Every 5 minutes"],[600,"Every 10 minutes"],[1800,"Every 30 minutes"],[3600,"Every hour"]].map(([seconds,label]) => `<option value="${seconds}" ${Number(settings.update_interval_seconds) === seconds ? "selected" : ""}>${label}</option>`).join("")}</select></div><div class="field"><label for="runtime-verbose">Request logging</label><select id="runtime-verbose" name="verbose"><option value="false" ${!settings.verbose ? "selected" : ""}>Quiet</option><option value="true" ${settings.verbose ? "selected" : ""}>Verbose</option></select></div></div><div class="form-actions"><button class="button primary" type="submit">Save watcher settings</button></div></form><div class="notice section-gap"><span>↗</span><div><strong>Connection changes stay local to each client installation.</strong><br>The active AI opens sign-in and secure key collection itself; this panel never asks a human to run a shell command.</div></div></div></section>
+            ${settings.attachments ? renderAttachmentSettings() : ""}
             <section class="card" style="grid-column:1/-1"><div class="card-head"><h2>Download all workspace data</h2></div><div class="card-body"><p class="muted">Download a deterministic snapshot of the selected workspace, including the ledger and full logs. Authentication secrets are excluded. This is a private human backup, not the agent sync mirror; a failed download stays visible and no empty placeholder file is saved.</p><div class="form-actions" style="justify-content:flex-start"><button class="button primary" type="button" data-action="download-export" data-format="zip" ${state.projectId ? "" : "disabled"}>ZIP</button><button class="button" type="button" data-action="download-export" data-format="json" ${state.projectId ? "" : "disabled"}>Full JSON</button><button class="button" type="button" data-action="download-export" data-format="ledger.ndjson" ${state.projectId ? "" : "disabled"}>Ledger NDJSON</button><button class="button" data-action="download-export" data-format="full-log.txt" ${state.projectId ? "" : "disabled"}>Full log</button></div></div></section>
           </div>`;
       }
@@ -5414,6 +5738,11 @@
       });
 
       document.addEventListener("change", async event => {
+        if (event.target.id === "msgr-file-picker") {
+          try { await msgrUploadFiles(event.target); }
+          catch (error) { msgrSetStatus(error.message, true); }
+          return;
+        }
         if (event.target.closest?.(".msgr-composer") && event.target.name in (state.msgr?.compose || {})) {
           state.msgr.compose[event.target.name] = event.target.value;
           return;
@@ -5884,6 +6213,7 @@
           if (kind === "msgr-send") {
             await msgrSend(form, values);
           }
+          if (kind === "msgr-conversation") await msgrSaveConversation(form, values, formData);
           if (kind === "bulk-dispose") {
             const before = Number(values.before_seq);
             if (!Number.isFinite(before) || before < 1) throw new Error("Enter the event number to resolve through.");
@@ -5970,6 +6300,15 @@
             toast("Server runtime settings applied");
             render();
           }
+          if (kind === "save-attachment-settings") {
+            const maxBytes = Math.round(Number(values.max_mib) * 1048576);
+            if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > Number(state.serverSettings.attachments.hard_max_bytes)) throw new Error("Enter a file size within the server limit.");
+            state.serverSettings = await api("/v1/settings", { method: "PUT", body: {
+              attachments: { max_bytes: maxBytes, allowed_extensions: formData.getAll("allowed_extensions") }
+            } });
+            toast("Chat file settings saved");
+            render({ force: true });
+          }
           if (kind === "set-lead") {
             await mutate("Lead director updated", () => api(pathFor("/lead"), { method: "PUT", body: { agent_id: values.agent_id || null } }));
           }
@@ -6006,6 +6345,7 @@
             form.reset();
           }
         } catch (error) {
+          if (kind === "msgr-conversation" && $("#msgr-editor-error")) $("#msgr-editor-error").textContent = error.message;
           toast(error.message, "error");
         } finally {
           busy(false);

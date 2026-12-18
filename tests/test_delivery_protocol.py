@@ -15,7 +15,7 @@ SPEC.loader.exec_module(c)
 class DeliveryProtocolTests(unittest.TestCase):
     def test_managed_protocol_requires_distinct_delivery_proofs_and_safe_repair(self):
         block = c.managed_instruction_block("example", "/unused/database")
-        self.assertIn("v=16 project=example", block)
+        self.assertIn("v=17 project=example", block)
         for requirement in (
                 "recent successful watcher poll", "current session's receiver",
                 "actual delivery at a supported boundary", "supported host",

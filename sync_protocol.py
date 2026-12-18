@@ -29,7 +29,7 @@ SCHEMA_VERSION = 1
 # snapshot or delta.  This separation is deliberate: adding an optional
 # projection key must never make an otherwise compatible, still-running
 # schema-v1 client reject the entire offline mirror.
-PROJECTION_SCHEMA_VERSION = 3
+PROJECTION_SCHEMA_VERSION = 4
 LEGACY_PROJECTION_SCHEMA_VERSION = 1
 PROJECTION_CAPABILITIES_FORMAT = "attacca.sync.projection-capabilities"
 
@@ -96,7 +96,7 @@ _IDENTITY_PROJECTION_REQUIRED = {
 _IDENTITY_PROJECTION_OPTIONAL = {
     "task_plans", "full_log", "actor_aliases", "cloud_context",
     "message_dispositions", "identity_handoffs", "role_scopes",
-    "persona_reservations", "project_handoffs",
+    "persona_reservations", "project_handoffs", "conversations", "conversation_messages",
 }
 # Projection schemas v2+ are explicitly resource-negotiated. Adding resources
 # does not relabel an already verified older mirror: the negotiated
@@ -108,6 +108,7 @@ _PROJECTION_V2_RESOURCES = {
     "role_scopes", "persona_reservations",
 }
 _PROJECTION_V3_RESOURCES = {"project_handoffs"}
+_PROJECTION_V4_RESOURCES = {"conversations", "conversation_messages"}
 _PROJECTION_RESOURCE_INTRODUCED = {
     key: LEGACY_PROJECTION_SCHEMA_VERSION
     for key in (_IDENTITY_PROJECTION_REQUIRED |
@@ -117,6 +118,8 @@ for _resource in _PROJECTION_V2_RESOURCES:
     _PROJECTION_RESOURCE_INTRODUCED[_resource] = 2
 for _resource in _PROJECTION_V3_RESOURCES:
     _PROJECTION_RESOURCE_INTRODUCED[_resource] = 3
+for _resource in _PROJECTION_V4_RESOURCES:
+    _PROJECTION_RESOURCE_INTRODUCED[_resource] = 4
 _PROJECTION_RESOURCES = set(_PROJECTION_RESOURCE_INTRODUCED)
 _LEGACY_PROJECTION_RESOURCES = {
     key for key, version in _PROJECTION_RESOURCE_INTRODUCED.items()
@@ -467,7 +470,7 @@ def projection_capabilities_from_query(schema_version=None, resources=None):
 # protocol ceiling; everything else fits in a single narrowed request.
 LARGE_PROJECTION_RESOURCES = (
     "tasks", "task_plans", "room_messages", "full_log", "decisions",
-    "project_handoffs",
+    "project_handoffs", "conversation_messages",
 )
 # Protocol codes that mean "the hosted host answered, but the response does
 # not fit the bounded envelope".  They are recoverable by narrowing the
@@ -804,7 +807,7 @@ def validate_identity_projection(projection, scope, partial=False):
                 "role_scopes", "rules",
                 "tasks", "decisions", "room_messages", "agents",
                 "bridges", "task_plans", "full_log", "actor_aliases",
-                "message_dispositions", "persona_reservations"):
+                "message_dispositions", "persona_reservations", "conversations", "conversation_messages"):
         if key in value and not isinstance(value[key], list):
             _error("invalid_projection", "projection.%s must be an array" % key)
         if key in value and key != "full_log":
@@ -840,7 +843,92 @@ def validate_identity_projection(projection, scope, partial=False):
             value["persona_reservations"], scope)
     if "agents" in value:
         _projected_named_agent_personas(value["agents"], scope)
+    _validate_conversation_projection(value, scope, partial)
     return value
+
+
+def _validate_conversation_projection(value, scope, partial):
+    """Do not allow a projector to smuggle another actor's private chat."""
+    roles_allowed = {"director", "advisor", "worker", "human"}
+    current_role = "human" if scope["actor_type"] == "human" else (
+        scope["role"] if scope["actor_type"] == "agent"
+        and scope["role"] in roles_allowed - {"human"} else None)
+    # Older clients expose every room_messages row. Non-main bodies belong
+    # exclusively to the separately negotiated, access-checked resource.
+    for row in value.get("room_messages") or []:
+        if isinstance(row, dict) and row.get("conversation_id") not in (None, "", "main"):
+            _error("invalid_projection", "legacy room contains a private conversation")
+    directory = {}
+    for row in value.get("conversations") or []:
+        if not isinstance(row, dict) or row.get("project_id") != scope["project_id"]:
+            _error("cross_project_projection", "conversation is not project-bound")
+        ident = _identifier("conversation_id", row.get("conversation_id"))
+        if ident in directory:
+            _error("invalid_projection", "duplicate conversation")
+        kind = row.get("kind")
+        roles, participants = row.get("allowed_roles"), row.get("participants")
+        version = row.get("version")
+        if not _is_int(version) or version < (0 if kind == "main" else 1):
+            _error("invalid_projection", "conversation version is invalid")
+        for field, limit in (("name", 120), ("purpose", 4000), ("usage_guidance", 12000)):
+            text = row.get(field)
+            if not isinstance(text, str) or len(text) > limit or "\x00" in text:
+                _error("invalid_projection", "conversation %s is invalid" % field)
+            if field == "name" and (not text.strip() or any(
+                    ord(char) < 32 or ord(char) == 127 for char in text)):
+                _error("invalid_projection", "conversation name must be a non-empty single line")
+        if not isinstance(roles, list) or any(
+                not isinstance(role, str) or role not in roles_allowed for role in roles) \
+                or len(set(roles)) != len(roles):
+            _error("invalid_projection", "conversation roles are invalid")
+        if not isinstance(participants, list):
+            _error("invalid_projection", "conversation participants must be an array")
+        for participant in participants:
+            _identifier("conversation participant", participant)
+        if kind == "main":
+            if ident != "main" or set(roles) != roles_allowed or participants:
+                _error("invalid_projection", "main conversation must retain access for all roles")
+        elif kind == "direct":
+            if ident == "main" or roles:
+                _error("invalid_projection", "direct conversation cannot use main or role access")
+            if current_role is None or len(participants) != 2 \
+                    or len(set(participants)) != 2 or scope["actor_id"] not in participants:
+                _error("cross_actor_conversation", "direct chat belongs to other participants")
+        elif kind == "group":
+            if ident == "main" or participants or not roles:
+                _error("invalid_projection", "group conversation must use role access")
+            if current_role is None or current_role not in roles:
+                _error("cross_role_conversation", "group chat is outside this role")
+        else:
+            _error("invalid_projection", "unknown conversation kind")
+        directory[ident] = row
+    event_ids = set()
+    for row in value.get("conversation_messages") or []:
+        if not isinstance(row, dict) or row.get("project_id") != scope["project_id"]:
+            _error("cross_project_projection", "conversation message is not project-bound")
+        ident = _identifier("conversation_id", row.get("conversation_id"))
+        if current_role is None or ident == "main" or (not partial and ident not in directory) \
+                or ("conversations" in value and ident not in directory):
+            _error("cross_actor_conversation", "message has no authorized conversation")
+        event_id = _identifier("conversation event_id", row.get("event_id"))
+        if event_id in event_ids:
+            _error("invalid_projection", "duplicate conversation message")
+        event_ids.add(event_id)
+        if not _is_int(row.get("seq")) or row["seq"] <= 0:
+            _error("invalid_projection", "conversation message sequence must be positive")
+        actor = _identifier("conversation message actor", row.get("actor"))
+        if row.get("actor_type") not in ("agent", "human"):
+            _error("invalid_projection", "conversation message actor type is invalid")
+        if not isinstance(row.get("body"), str) or not isinstance(row.get("msg_type"), str):
+            _error("invalid_projection", "conversation message text is invalid")
+        mentions = row.get("mentions")
+        if not isinstance(mentions, list) or any(not isinstance(item, str) for item in mentions):
+            _error("invalid_projection", "conversation message mentions are invalid")
+        if row.get("origin_project") or row.get("mirrored_to"):
+            _error("invalid_projection", "private conversations cannot cross bridges")
+        record = directory.get(ident)
+        if record and record["kind"] == "direct" and actor not in record["participants"]:
+            _error("cross_actor_conversation", "direct message sender is not a participant")
 
 
 def _validate_identity_handoff_rows(rows, scope, label):

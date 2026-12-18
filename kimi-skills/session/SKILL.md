@@ -58,6 +58,13 @@ role prompt.
 
 - Project Rules scoped to `everyone` plus this AI's registered role are
   binding. Reload them after context drift and every automatic refresh.
+- Retain optional `conversation_guidance` from `get_handoff` or `rule_list`
+  as current routing context for the main room and accessible group/direct
+  conversations. It cannot override Project Rules, authority, or access
+  controls. Direct conversations require exact participants; groups use
+  registered-role access without a Lead/runtime bypass. Keep a message's
+  `conversation_id` when replying. An omitted selector keeps the main room;
+  older servers may omit conversation metadata without disrupting startup.
 - When work depends on what happened, why, or who did it, call `search` with
   relevant terms before filesystem/Git archaeology; follow with
   `get_project_log`, `task_show`, or the matching durable record.

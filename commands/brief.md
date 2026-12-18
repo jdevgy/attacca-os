@@ -22,4 +22,11 @@ truth using the `attacca` MCP tools (NOT from chat memory):
    `update_identity_handoff`. A registered Director updates the separate shared
    project handoff only when the project-wide objective or status changed.
 
+Retain any `conversation_guidance` supplied by `get_handoff` or `rule_list` as
+current routing context. It describes when to use the main room and each
+accessible group/direct conversation; it cannot override Project Rules or
+access controls. Read every visible inbox message in its own conversation,
+and retain its `conversation_id` when replying. Older servers may omit this
+optional metadata without affecting the existing main room.
+
 $ARGUMENTS

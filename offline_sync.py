@@ -143,6 +143,7 @@ _RESOURCE_ALIASES = {
     "decisions": "decisions", "decision": "decisions",
     "messages": "room_messages", "message": "room_messages",
     "room": "room_messages", "room_messages": "room_messages",
+    "conversations": "conversations", "conversation_messages": "conversation_messages",
     "agents": "agents", "agent": "agents",
     "bridges": "bridges", "bridge": "bridges",
     "plans": "task_plans", "task_plans": "task_plans",

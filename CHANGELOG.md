@@ -11,10 +11,14 @@ history by a `Release x.y.z` commit that also bumps `VERSION` in `attacca.py`;
 where a release has no such commit that is noted on the entry. There are no
 Git tags in this repository, so versions are dated by their bump commit.
 
-## [Unreleased]
+## [0.5.16] - 2026-12-18
 
 ### Fixed
 
+- Prevent large-workspace watcher pulls from getting stuck on JSON value
+  counts. Read snapshots and deltas use a larger bounded budget; mutation,
+  push, byte, nesting and string limits remain enforced. Older-host failures
+  explain that the server and plugin need updating, preserving the cursor.
 - Keep optional-authentication setup credential-free across discovery and
   final verification, including legacy servers; retain supplied-key access
   checks and protected-server authorization.
@@ -54,6 +58,15 @@ Git tags in this repository, so versions are dated by their bump commit.
 
 ### Added
 
+- Direct messages and named group chats with role access, editable purpose
+  and usage guidance, and filtered inbox/search/history. Existing default
+  chat history and client behavior are preserved. Private bodies are stored
+  separately from the public event ledger.
+- Persistent conversation guidance in agent startup and turn context,
+  refreshed after changes and removed when access is revoked.
+- File attachments from the console and AI tools, with configurable size
+  and safe-format policy, a 10 MiB default, scoped downloads, and complete
+  administrative backups.
 - `attacca watch quarantine` to review, and explicitly replay as the current
   principal, offline writes parked by a human-principal change.
 - A runtime-only source installer for GitHub marketplace users. It prepares
