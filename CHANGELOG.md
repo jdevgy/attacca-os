@@ -11,7 +11,7 @@ history by a `Release x.y.z` commit that also bumps `VERSION` in `attacca.py`;
 where a release has no such commit that is noted on the entry. There are no
 Git tags in this repository, so versions are dated by their bump commit.
 
-## [Unreleased]
+## [0.5.17] - 2026-12-18
 
 ### Fixed
 
