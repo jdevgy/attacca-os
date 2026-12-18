@@ -57,7 +57,13 @@ MAX_MUTATION_BYTES = 256 * 1024
 MAX_MUTATIONS = 100
 MAX_PULL_RECORDS = 1000
 MAX_JSON_DEPTH = 32
-MAX_JSON_ITEMS = 250000
+# Read envelopes contain the entire visible history and projection, and a
+# 64 MiB snapshot can exceed the former 250,000-value guard at only a few
+# thousand events. Keep a finite structural ceiling with room for growth;
+# use it for canonical mirror copies as well as snapshot/pull validation.
+# Writes, receipts and individual event records retain the original guard.
+MAX_JSON_ITEMS = 4_000_000
+MAX_WRITE_JSON_ITEMS = 250_000
 MAX_IDENTIFIER_LENGTH = 200
 MAX_OPERATION_LENGTH = 128
 MAX_STRING_BYTES = 8 * 1024 * 1024
@@ -174,9 +180,14 @@ def _canonical_json_bytes(value):
         _error("invalid_json", "value is not canonical JSON: %s" % error)
 
 
-def canonical_json_bytes(value, max_bytes=None):
-    """Return deterministic JSON bytes after bounded structural validation."""
-    _validate_json_tree(value)
+def canonical_json_bytes(value, max_bytes=None, *, max_items=None):
+    """Return deterministic JSON bytes after bounded structural validation.
+
+    The default covers complete read envelopes and their local mirror
+    copies. Write boundaries explicitly pass ``MAX_WRITE_JSON_ITEMS``;
+    increasing read capacity must not increase accepted write complexity.
+    """
+    _validate_json_tree(value, max_items=max_items)
     data = _canonical_json_bytes(value)
     if max_bytes is not None and len(data) > int(max_bytes):
         raise EnvelopeTooLarge(
@@ -186,11 +197,19 @@ def canonical_json_bytes(value, max_bytes=None):
     return data
 
 
-def _json_copy(value, max_bytes=None):
-    return json.loads(canonical_json_bytes(value, max_bytes=max_bytes))
+def _json_copy(value, max_bytes=None, *, max_items=MAX_WRITE_JSON_ITEMS):
+    # Most contract objects are requests, receipts or individual records.
+    # Only complete projections and read envelopes opt into the read budget.
+    return json.loads(canonical_json_bytes(
+        value, max_bytes=max_bytes, max_items=max_items))
 
 
-def _validate_json_tree(value):
+def _validate_json_tree(value, *, max_items=None):
+    if max_items is None:
+        max_items = MAX_JSON_ITEMS
+    if not _is_int(max_items) or max_items < 1:
+        raise ValueError("max_items must be a positive integer")
+    max_items = min(max_items, MAX_JSON_ITEMS)
     seen = set()
     item_count = 0
 
@@ -200,8 +219,9 @@ def _validate_json_tree(value):
             _error("json_too_deep", "%s exceeds JSON depth %d" % (
                 path, MAX_JSON_DEPTH))
         item_count += 1
-        if item_count > MAX_JSON_ITEMS:
-            _error("json_too_many_items", "JSON contains too many values")
+        if item_count > max_items:
+            _error("json_too_many_items",
+                   "JSON contains more than %d values" % max_items)
         if item is None or isinstance(item, (bool, int)):
             return
         if isinstance(item, float):
@@ -772,7 +792,8 @@ def validate_identity_projection(projection, scope, partial=False):
     required = set() if partial else _IDENTITY_PROJECTION_REQUIRED
     allowed = _IDENTITY_PROJECTION_REQUIRED | _IDENTITY_PROJECTION_OPTIONAL
     _exact_keys(projection, required, allowed - required, label="identity projection")
-    value = _json_copy(projection, max_bytes=MAX_SNAPSHOT_BYTES)
+    value = _json_copy(projection, max_bytes=MAX_SNAPSHOT_BYTES,
+                       max_items=MAX_JSON_ITEMS)
     _reject_secret_keys(value)
     if "project" in value:
         project = value["project"]
@@ -1234,7 +1255,8 @@ def validate_snapshot(envelope, expected_scope=None, expected_visibility=None):
         "generated_at", "cursor", "records", "projection",
         "projection_sha256",
     }, label="snapshot")
-    value = _json_copy(envelope, max_bytes=MAX_SNAPSHOT_BYTES)
+    value = _json_copy(envelope, max_bytes=MAX_SNAPSHOT_BYTES,
+                       max_items=MAX_JSON_ITEMS)
     if value["format"] != SNAPSHOT_FORMAT or value["schema_version"] != SCHEMA_VERSION:
         _error("unsupported_snapshot", "unsupported snapshot format or schema")
     scope = validate_scope(value["scope"], expected_scope=expected_scope)
@@ -1350,7 +1372,8 @@ def validate_pull_result(envelope, expected_scope=None, expected_visibility=None
     else:
         _error("invalid_pull_status", "pull status must be ok or reset_required")
     _exact_keys(envelope, required, label="pull result")
-    value = _json_copy(envelope, max_bytes=MAX_PULL_BYTES)
+    value = _json_copy(envelope, max_bytes=MAX_PULL_BYTES,
+                       max_items=MAX_JSON_ITEMS)
     if value["format"] != PULL_RESULT_FORMAT or value["schema_version"] != SCHEMA_VERSION:
         _error("unsupported_pull_result", "unsupported pull result format or schema")
     scope = validate_scope(value["scope"], expected_scope=expected_scope)
@@ -1907,6 +1930,7 @@ __all__ = [
     "PROJECTION_CAPABILITIES_FORMAT", "GENESIS_HASH",
     "MAX_SNAPSHOT_BYTES", "MAX_PULL_BYTES",
     "MAX_PUSH_BYTES", "MAX_MUTATION_BYTES", "MAX_MUTATIONS",
+    "MAX_JSON_ITEMS", "MAX_WRITE_JSON_ITEMS",
     "MAX_PULL_RECORDS", "SyncProtocolError", "EnvelopeTooLarge",
     "is_schema_compatibility_error",
     "canonical_json_bytes", "utc_now", "validate_scope",

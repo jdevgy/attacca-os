@@ -184,9 +184,9 @@ class SyncServerAdapters:
     fault_injector: object = None
 
 
-def _json_copy(value, max_bytes=None):
+def _json_copy(value, max_bytes=None, *, max_items=None):
     return json.loads(protocol.canonical_json_bytes(
-        value, max_bytes=max_bytes).decode("utf-8"))
+        value, max_bytes=max_bytes, max_items=max_items).decode("utf-8"))
 
 
 def _row_dict(cursor, row):
@@ -480,7 +480,8 @@ class SyncServerEngine:
                 "read_events adapter must return an iterable") from error
         if limit is not None and len(events) > int(limit):
             raise SyncServerStateError("read_events adapter ignored its limit")
-        return [_json_copy(item, max_bytes=protocol.MAX_MUTATION_BYTES * 2)
+        return [_json_copy(item, max_bytes=protocol.MAX_MUTATION_BYTES * 2,
+                           max_items=protocol.MAX_WRITE_JSON_ITEMS)
                 for item in events]
 
     def _project_view(self, scope, mode, start, through, events,
@@ -920,7 +921,8 @@ class SyncServerEngine:
         self._require_authorized(scope, "sync.push")
         # Parse only enough bounded JSON to select the trusted journal device
         # partition.  Project/principal/actor always come from ``scope``.
-        bounded = _json_copy(envelope, max_bytes=protocol.MAX_PUSH_BYTES)
+        bounded = _json_copy(envelope, max_bytes=protocol.MAX_PUSH_BYTES,
+                             max_items=protocol.MAX_WRITE_JSON_ITEMS)
         device_id = bounded.get("device_id") if isinstance(bounded, dict) else None
         client_id = bounded.get("client_id") if isinstance(bounded, dict) else None
         if not isinstance(device_id, str):

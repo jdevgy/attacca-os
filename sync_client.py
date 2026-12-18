@@ -595,7 +595,8 @@ class AuthenticatedSyncHttpClient:
         self._compatibility_optional_auth = True
 
     def _request(self, method, path, *, query=None, envelope=None,
-                 max_response_bytes, timeout=None):
+                 max_response_bytes, timeout=None,
+                 max_response_items=protocol.MAX_WRITE_JSON_ITEMS):
         url = self.route_base + path
         if query:
             url += "?" + urlencode(query)
@@ -606,7 +607,8 @@ class AuthenticatedSyncHttpClient:
         body = None
         if envelope is not None:
             body = protocol.canonical_json_bytes(
-                envelope, max_bytes=protocol.MAX_PUSH_BYTES)
+                envelope, max_bytes=protocol.MAX_PUSH_BYTES,
+                max_items=protocol.MAX_WRITE_JSON_ITEMS)
             headers["Content-Type"] = "application/json"
         response = self._transport.request(
             method, url, headers=headers, body=body,
@@ -657,6 +659,10 @@ class AuthenticatedSyncHttpClient:
                     "unnegotiated_projection_resource",
                 } else SyncResponseError
             suffix = " (%s)" % protocol_code if protocol_code else ""
+            if protocol_code == "json_too_many_items":
+                suffix += (
+                    ". Check that both the Attacca server and installed "
+                    "plugin are up to date; keep the existing mirror and cursor")
             raise error_class(
                 "Attacca sync endpoint returned HTTP %d%s" %
                 (response.status, suffix),
@@ -666,12 +672,15 @@ class AuthenticatedSyncHttpClient:
             raise SyncResponseError("Attacca sync response is not JSON")
         try:
             value = json.loads(response.body.decode("utf-8"))
-            protocol.canonical_json_bytes(value, max_bytes=max_response_bytes)
+            protocol.canonical_json_bytes(
+                value, max_bytes=max_response_bytes,
+                max_items=max_response_items)
             return value
         except (UnicodeDecodeError, json.JSONDecodeError,
                 protocol.SyncProtocolError) as error:
             raise SyncResponseError(
-                "Attacca sync endpoint returned malformed JSON") from error
+                "Attacca sync endpoint returned malformed JSON",
+                protocol_code=getattr(error, "code", None)) from error
 
     def bind_verified_identity(self, scope, visibility_fingerprint):
         """Rebind actor/role only after a validated full snapshot reset."""
@@ -687,6 +696,7 @@ class AuthenticatedSyncHttpClient:
             query=protocol.projection_capabilities_query(
                 self.projection_capabilities),
             max_response_bytes=protocol.MAX_SNAPSHOT_BYTES,
+            max_response_items=protocol.MAX_JSON_ITEMS,
             timeout=self.read_timeout_seconds)
         try:
             checked = protocol.validate_snapshot(value)
@@ -745,6 +755,7 @@ class AuthenticatedSyncHttpClient:
                 self.projection_capabilities)
             | protocol.projection_subset_query(subset),
             max_response_bytes=protocol.MAX_PULL_BYTES,
+            max_response_items=protocol.MAX_JSON_ITEMS,
             timeout=self.read_timeout_seconds)
         try:
             checked = protocol.validate_pull_result(value)
