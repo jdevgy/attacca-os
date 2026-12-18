@@ -191,6 +191,10 @@ except Exception:
     _CAPTURED_WATCHER_LAUNCH_IDENTITY = None
 
 _SYNC_MODULE_CACHE = {}
+# Set while this process runs the watcher daemon: it compares and merges every
+# mirror on every pass, so its offline module keeps verified mirror content
+# between passes.  Every other process keeps only verified headers.
+_WATCHER_RETAINS_MIRROR_CONTENT = False
 _TERMINAL_MODULE_CACHE = {}
 _RUNTIME_SOURCE_CACHE = {}
 _RUNTIME_SOURCE_CACHE_LIMIT = 32
@@ -2660,6 +2664,19 @@ def _evict_terminal_runtime(key):
     sys.modules.pop(qualified, None)
 
 
+def _watcher_apply_mirror_retention(offline_module):
+    retain = getattr(offline_module, "retain_verified_mirror_content", None)
+    if retain is not None:
+        retain(_WATCHER_RETAINS_MIRROR_CONTENT)
+
+
+def _watcher_set_mirror_retention(enabled):
+    global _WATCHER_RETAINS_MIRROR_CONTENT
+    _WATCHER_RETAINS_MIRROR_CONTENT = bool(enabled)
+    for _, offline_module, _ in list(_SYNC_MODULE_CACHE.values()):
+        _watcher_apply_mirror_retention(offline_module)
+
+
 def _watcher_sync_modules():
     """Load schema-v1 clients only from this stable lifecycle image."""
     root = _plugin_root().resolve()
@@ -2670,6 +2687,7 @@ def _watcher_sync_modules():
     if key in _SYNC_MODULE_CACHE:
         cached = _SYNC_MODULE_CACHE.pop(key)
         _SYNC_MODULE_CACHE[key] = cached
+        _watcher_apply_mirror_retention(cached[1])
         return cached
     package_name = _runtime_namespace("_attacca_hook_sync_", key)
     package = sys.modules.get(package_name)
@@ -2695,6 +2713,7 @@ def _watcher_sync_modules():
         raise
     result = (loaded["sync_protocol"], loaded["offline_sync"],
               loaded["sync_client"])
+    _watcher_apply_mirror_retention(result[1])
     _SYNC_MODULE_CACHE[key] = result
     while len(_SYNC_MODULE_CACHE) > _RUNTIME_MODULE_CACHE_LIMIT:
         oldest = next(iter(_SYNC_MODULE_CACHE))
@@ -7004,6 +7023,7 @@ def _watcher_daemon_loop(plugin_root, nonce, wait=None, clock=None,
             return {"ok": True, "already_running": True}
     ticks = 0
     try:
+        _watcher_set_mirror_retention(True)
         _watcher_mark_daemon(
             nonce, plugin_root, launch_identity=launch_identity, running=True,
             started_at=datetime.now(timezone.utc).isoformat(),
@@ -7014,7 +7034,14 @@ def _watcher_daemon_loop(plugin_root, nonce, wait=None, clock=None,
                 target=_watcher_busy_heartbeat,
                 args=(pulse, nonce, plugin_root, launch_identity, clock),
                 name="attacca-watcher-busy-heartbeat", daemon=True)
-            helper.start()
+            try:
+                helper.start()
+            except RuntimeError as error:
+                # The helper only refreshes the heartbeat during a long
+                # pass; without it the daemon runs as releases before it did.
+                helper = None
+                _watcher_daemon_log(
+                    "busy heartbeat helper not started: %s" % _trim(error, 200))
         try:
             # Daemon start is one of the explicit repair points: drop
             # stale-root and duplicate registrations (never one whose outbox
@@ -7110,6 +7137,7 @@ def _watcher_daemon_loop(plugin_root, nonce, wait=None, clock=None,
                                "stopped_at": datetime.now(
                                    timezone.utc).isoformat()})
         _mutate_state(path, stopped)
+        _watcher_set_mirror_retention(False)
         if fcntl is not None:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
         lock.close()
@@ -8899,7 +8927,10 @@ def _watcher_accept_synced_identity(entry, adapter):
 
     For the native adapter the returned snapshot carries only the projection
     resource its one caller reads (``conversations``); see
-    :func:`_watcher_native_offline_adapter`.
+    :func:`_watcher_native_offline_adapter`.  Its proof and that resource are
+    read under two acquisitions of the identity lock, so the agreement of
+    digest and cursor is not compared for it: the adapter itself refuses a
+    mirror of another scope or visibility on every read.
     """
     if adapter is None or not isinstance(entry, dict):
         raise RuntimeError("offline sync adapter/subscription is unavailable")

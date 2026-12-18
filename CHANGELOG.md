@@ -25,11 +25,18 @@ Git tags in this repository, so versions are dated by their bump commit.
   convergence proof reports it. An advance validates the merged projection
   once and writes the file once, in one pass, with the same bytes as before.
   The watcher's convergence check no longer copies and re-validates the
-  snapshot when it does not use it.
+  snapshot when it does not use it. Only the watcher daemon keeps the parsed
+  content of its most recently used mirrors between passes (at most four and
+  160 MiB of mirror files, which take about 1.5 to 2.6 times that in
+  memory); other processes keep only each verified mirror's small header and
+  read the content back, without validating it again, when the file still
+  has the bytes they verified.
 - Keep the daemon's heartbeat fresh during a long loop pass that is still
   making progress: a helper thread beats every 30 seconds, stops beating once
   the loop has made no progress for five minutes, and never writes after the
-  daemon's stop record.
+  daemon's stop record. A pass that hangs is therefore seen as stale about
+  seven minutes after it began (five, plus the two minutes readers allow),
+  against two minutes before.
 
 ## [0.5.16] - 2026-12-18
 

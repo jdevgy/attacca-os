@@ -10,8 +10,10 @@ Run by hand from the repository root (it is not part of the unit suite)::
 release, say) on the same generated mirror; the mirror, the host's answers
 and the identity are built once with this checkout's test fixture and kept
 in ``--work``.  Every step runs in a fresh process, so nothing verified or
-cached in one step helps the next.  The mirror is made-up data
-(``MirrorFixture`` in ``tests/test_watcher_mirror_load.py``).
+cached in one step helps the next.  Each step keeps mirror content between
+calls, as the watcher daemon does, when the measured ``offline_sync.py`` has
+that switch.  The mirror is made-up data (``MirrorFixture`` in
+``tests/test_watcher_mirror_load.py``).
 """
 
 import argparse
@@ -99,6 +101,9 @@ def run_step(step, source, work):
         if event == "open" and args:
             opened.append(str(args[0]))
 
+    retain = getattr(offline, "retain_verified_mirror_content", None)
+    if retain is not None:
+        retain(True)
     engine = offline.OfflineProjectSync(
         storage, meta["server_url"], meta["scope"], "client_bench",
         "device_bench", visibility_fingerprint=meta["visibility"],

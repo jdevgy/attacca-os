@@ -129,16 +129,26 @@ CHUNKED_PULL_ATTEMPTS = 3
 # this process's own atomic replace while it holds the identity lock (and
 # only when the inode is the one it wrote).  Every writer of every version
 # replaces the file atomically under that lock, so another writer always
-# changes the inode and ctime, and ctime cannot be set back by utime().  The
-# cache never changes what is stored on disk or how it is verified.  Content
-# (the parsed snapshot) is kept for the few most recently used mirrors only;
-# a mirror whose content was dropped keeps its small verified header, and its
-# content is read back only after the file's bytes prove to be the verified
-# ones (same identity stamps and same SHA-256 of the whole file).
+# changes the inode and ctime, and ctime cannot be set back by utime().
+# Where timestamps are coarse (an older kernel's clock tick, or st_ctime as
+# the creation time on Windows before Python 3.12), a same-size in-place edit
+# within one tick can keep every stamp; the process then keeps serving the
+# copy it verified (stale, never unverified: restoring content also checks
+# the file's SHA-256) until the file next changes.  The
+# cache never changes what is stored on disk or how it is verified.  By
+# default only the small verified header is kept between calls: a mirror's
+# content (the parsed snapshot) is read back when a call needs it, and only
+# after the file's bytes prove to be the verified ones (same identity stamps
+# and same SHA-256 of the whole file).  A process that reads every mirror on
+# every pass (the watcher daemon) can keep the content of the few most
+# recently used mirrors with retain_verified_mirror_content().
 _VERIFIED_MIRRORS = collections.OrderedDict()
 _VERIFIED_MIRRORS_LOCK = threading.Lock()
+_RETAIN_VERIFIED_CONTENT = False
 _VERIFIED_MIRROR_CONTENT_ENTRIES = 4
-# Two mirrors at the protocol ceiling (MAX_SNAPSHOT_BYTES + 1 MiB each) fit.
+# Counted in file bytes: two mirrors at the protocol ceiling (MAX_SNAPSHOT_BYTES
+# + 1 MiB each) fit.  Parsed content takes roughly 1.5 to 2.6 times its file
+# size in memory, depending on how small its rows are.
 _VERIFIED_MIRROR_CONTENT_BYTES = 160 * 1024 * 1024
 _VERIFIED_MIRROR_HEADER_ENTRIES = 64
 # Projection resources whose protocol validation is row by row and is not
@@ -697,12 +707,31 @@ def _mirror_cache_get(key, signature):
         return entry
 
 
+def retain_verified_mirror_content(enabled=True):
+    """Keep verified mirror content between calls in this process, or stop.
+
+    Off by default, so a process that reads a mirror now and then (an MCP
+    server, a lifecycle hook) holds only small headers.  Turning it off drops
+    the content already kept.
+    """
+    global _RETAIN_VERIFIED_CONTENT
+    with _VERIFIED_MIRRORS_LOCK:
+        _RETAIN_VERIFIED_CONTENT = bool(enabled)
+        if not _RETAIN_VERIFIED_CONTENT:
+            for item_key, item in list(_VERIFIED_MIRRORS.items()):
+                if item.wrapper is not None:
+                    _VERIFIED_MIRRORS[item_key] = item.without_content()
+
+
 def _mirror_cache_put(key, entry):
-    """Remember one verified mirror; keep content only for the newest few."""
+    """Remember one verified mirror; keep content only for the newest few,
+    and only in a process that retains content."""
     with _VERIFIED_MIRRORS_LOCK:
         if entry is None or entry.signature is None:
             _VERIFIED_MIRRORS.pop(key, None)
             return
+        if not _RETAIN_VERIFIED_CONTENT and entry.wrapper is not None:
+            entry = entry.without_content()
         _VERIFIED_MIRRORS[key] = entry
         _VERIFIED_MIRRORS.move_to_end(key)
         kept_entries = kept_bytes = 0
@@ -1363,7 +1392,6 @@ class OfflineProjectSync:
         wrapper["snapshot"] = checked
         _mirror_cache_put(str(target_path), _VerifiedMirror(
             signature, hashlib.sha256(data).hexdigest(), len(data), wrapper))
-        del data
         if scope_change:
             self._rebind_scope_locked(
                 checked["scope"], checked["visibility_fingerprint"])
@@ -1412,9 +1440,19 @@ class OfflineProjectSync:
         }
         # wrapper values = header values (its root counted once) + snapshot
         # values; the one-key frame adds its own root back.
-        framed = protocol.canonical_json_bytes(
-            {"snapshot": snapshot},
-            max_items=protocol.MAX_JSON_ITEMS - _json_node_count(header) + 1)
+        try:
+            framed = protocol.canonical_json_bytes(
+                {"snapshot": snapshot},
+                max_items=protocol.MAX_JSON_ITEMS - _json_node_count(header)
+                + 1)
+        except protocol.SyncProtocolError as error:
+            if error.code != "json_too_many_items":
+                raise
+            # The walk ran with the budget the header leaves; report the
+            # wrapper's bound, as the former whole-wrapper walk did.
+            raise protocol.SyncProtocolError(
+                error.code, "JSON contains more than %d values" %
+                protocol.MAX_JSON_ITEMS) from None
         frame = b'{"snapshot":'
         if not framed.startswith(frame) or not framed.endswith(b"}"):
             raise protocol.SyncProtocolError(
@@ -2457,7 +2495,12 @@ class OfflineProjectSync:
         with self._locked():
             wrapper = self._load_mirror_locked()
             snapshot = wrapper["snapshot"]
-            if _prevalidated:
+            if _prevalidated and result.get("scope") == self.scope \
+                    and result.get("visibility_fingerprint") == \
+                    self.visibility_fingerprint:
+                # Validated before this lock was taken, with the scope and
+                # visibility the adapter still has.  An adapter reset since
+                # gets the full validation below and its refusal.
                 checked = result
             else:
                 try:
@@ -2499,13 +2542,18 @@ class OfflineProjectSync:
             records = list(snapshot["records"]) + list(checked["records"])
             try:
                 advanced = self._merged_snapshot(checked, projection, records)
-                encoded = self._encode_mirror(advanced)
             except protocol.SyncProtocolError as error:
                 error_class = OfflineSchemaCompatibilityError \
                     if protocol.is_schema_compatibility_error(error) \
                     else OfflineMirrorError
                 raise error_class(
                     "merged pull projection failed validation: %s" % error) from error
+            try:
+                encoded = self._encode_mirror(advanced)
+            except protocol.SyncProtocolError as error:
+                # The former writer raised exactly this for a wrapper that
+                # broke its JSON bounds (_canonical_bytes in the replace).
+                raise OfflineSyncError(str(error)) from error
             self._install_checked_locked(advanced, encoded=encoded)
             return changed
 

@@ -347,9 +347,12 @@ class MirrorLoadTest(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.storage = Path(self.temporary.name) / "offline"
-        # Each test starts like a new process: nothing verified yet.
+        # Each test starts like a new process: nothing verified yet.  The
+        # process keeps mirror content, as the watcher daemon does.
         with offline._VERIFIED_MIRRORS_LOCK:
             offline._VERIFIED_MIRRORS.clear()
+        offline.retain_verified_mirror_content(True)
+        self.addCleanup(offline.retain_verified_mirror_content, False)
         self.validations = 0
         original = protocol.validate_snapshot
 
@@ -424,6 +427,77 @@ class MirrorLoadTest(unittest.TestCase):
         self.forget()
         self.assertEqual(engine.status()["mirror_cursor"], head["cursor"])
         self.assertEqual(self.validations, 1)
+
+    def test_a_process_that_is_not_the_watcher_keeps_only_the_header(self):
+        offline.retain_verified_mirror_content(False)
+        engine = self.installed(self.fixture.head_seq())
+        key = str(engine.mirror_path)
+        self.assertIsNone(offline._VERIFIED_MIRRORS[key].wrapper)
+        self.forget()
+        engine.status()
+        self.assertEqual(self.validations, 1)
+        self.assertIsNone(offline._VERIFIED_MIRRORS[key].wrapper)
+        self.validations = 0
+        with audited() as seen:
+            snapshot = engine.local_snapshot()
+            again = engine.local_snapshot()
+        # Read back from the bytes it verified: not validated again, not kept.
+        self.assertEqual(seen["open"].count(key), 2)
+        self.assertEqual(self.validations, 0)
+        self.assertIsNone(offline._VERIFIED_MIRRORS[key].wrapper)
+        self.assertEqual(snapshot, again)
+        self.assertEqual(snapshot["cursor"],
+                         self.fixture.cursor(self.fixture.head_seq()))
+
+    def test_turning_retention_off_drops_the_content_kept(self):
+        engine = self.installed(self.fixture.head_seq())
+        key = str(engine.mirror_path)
+        self.assertIsNotNone(offline._VERIFIED_MIRRORS[key].wrapper)
+        offline.retain_verified_mirror_content(False)
+        self.assertIsNone(offline._VERIFIED_MIRRORS[key].wrapper)
+        self.assertEqual(engine.status()["mirror_cursor"],
+                         self.fixture.cursor(self.fixture.head_seq()))
+        self.assertEqual(self.validations, 0)
+
+    def test_a_mirror_over_the_item_bound_is_refused_as_before(self):
+        older = self.fixture.snapshot(self.older)
+        head = self.fixture.snapshot()
+        # Each snapshot fits the bound; the wrapper around it does not.
+        engine = self.fixture.engine(self.storage, "client_a")
+        bound = offline._json_node_count(older)
+        with mock.patch.object(protocol, "MAX_JSON_ITEMS", bound):
+            with self.assertRaises(offline.OfflineSyncError) as raised:
+                engine.install_snapshot(older)
+        self.assertIs(type(raised.exception), offline.OfflineSyncError)
+        self.assertEqual(str(raised.exception),
+                         "JSON contains more than %d values" % bound)
+        engine = self.installed(self.older)
+        remote = ProjectorRemote(self.fixture)
+        remote.answer(self.older)
+        remote.answer(self.fixture.head_seq())
+        bound = offline._json_node_count(head)
+        with mock.patch.object(protocol, "MAX_JSON_ITEMS", bound):
+            with self.assertRaises(offline.OfflineSyncError) as raised:
+                engine.synchronize(remote)
+        self.assertIs(type(raised.exception), offline.OfflineSyncError)
+        self.assertEqual(str(raised.exception),
+                         "JSON contains more than %d values" % bound)
+        self.assertEqual(engine.status()["mirror_cursor"],
+                         self.fixture.cursor(self.older))
+
+    def test_a_pull_of_another_visibility_is_validated_again(self):
+        # The adapter was reset to another visibility after this pull was
+        # validated, without the lock: the install validates it again.
+        engine = self.installed(self.older)
+        pulled = engine._remote_pull(ProjectorRemote(self.fixture),
+                                     self.fixture.cursor(self.older))
+        stale = dict(pulled, visibility_fingerprint="sha256:" + "2" * 64)
+        with self.assertRaises(offline.OfflineMirrorError) as raised:
+            engine._install_pull_result(stale, _prevalidated=True)
+        self.assertTrue(str(raised.exception).startswith(
+            "pull result failed schema-v1/projection-v"), raised.exception)
+        self.assertEqual(engine.status()["mirror_cursor"],
+                         self.fixture.cursor(self.older))
 
     def test_a_file_changed_by_another_process_is_validated_in_full_again(self):
         engine = self.installed(self.older)
@@ -789,6 +863,36 @@ class BusyHeartbeatTest(unittest.TestCase):
         self.assertTrue(busy, "it beats while the stall limit allows")
         self.assertLess(busy[-1] - marks["start"], 0.8 + 0.4)
         self.assertGreater(max(at - beat for at, beat, _ in during), 1.5)
+
+    def test_only_the_running_daemon_keeps_mirror_content(self):
+        seen = []
+
+        def tick(key, now=None, **options):
+            seen.append(hook._watcher_sync_modules()[1]._RETAIN_VERIFIED_CONTENT)
+
+        patches = [
+            mock.patch.object(hook, "_watcher_tick", tick),
+            mock.patch.object(hook, "_prune_missing_watcher_subscriptions",
+                              lambda now=None, **options: {
+                                  "observed": [], "removed": []}),
+            mock.patch.object(hook, "_prune_stale_and_duplicate_subscriptions",
+                              lambda source=None: None),
+            mock.patch.object(hook, "_rearm_latched_subscriptions",
+                              lambda source=None: []),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.assertFalse(
+            hook._watcher_sync_modules()[1]._RETAIN_VERIFIED_CONTENT)
+        hook._watcher_daemon_loop(
+            ROOT, "nonce-retain", wait=lambda seconds: None, clock=time.time,
+            max_ticks=1,
+            launch_identity=hook._watcher_launch_identity_for_root(ROOT),
+            busy_heartbeat=False)
+        self.assertEqual(seen, [True])
+        self.assertFalse(
+            hook._watcher_sync_modules()[1]._RETAIN_VERIFIED_CONTENT)
 
     def test_a_dead_daemon_beats_no_more(self):
         code = "\n".join([
